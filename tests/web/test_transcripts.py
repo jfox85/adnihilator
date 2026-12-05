@@ -441,14 +441,40 @@ def test_outbox_failure_rotation_does_not_starve_newer_records(tmp_path):
     assert all(path.exists() for path in paths[:5])
 
 
-def test_mcp_negotiation_honestly_returns_only_supported_version(client):
+def test_mcp_negotiation_honestly_returns_only_supported_versions(client):
     headers = {'Accept': 'application/json, text/event-stream'}
     auth = ('admin', 'testpass')
-    result = client.post('/mcp', headers=headers, auth=auth, json=dict(jsonrpc='2.0', id=1, method='initialize', params={'protocolVersion': '2025-11-25'})).json()
-    assert result['result']['protocolVersion'] == '2025-03-26'
-    assert client.post('/mcp', headers={**headers, 'MCP-Protocol-Version': '2025-11-25'}, auth=auth, json=dict(jsonrpc='2.0', id=2, method='tools/list')).status_code == 400
-    assert client.post('/mcp', headers={**headers, 'MCP-Protocol-Version': '2025-03-26'}, auth=auth, json=dict(jsonrpc='2.0', id=2, method='tools/list')).status_code == 200
+    def initialize(version):
+        return client.post('/mcp', headers=headers, auth=auth, json=dict(jsonrpc='2.0', id=1, method='initialize', params={'protocolVersion': version})).json()['result']['protocolVersion']
+    for version in ('2025-03-26', '2025-06-18', '2025-11-25'):
+        assert initialize(version) == version
+        assert client.post('/mcp', headers={**headers, 'MCP-Protocol-Version': version}, auth=auth, json=dict(jsonrpc='2.0', id=2, method='tools/list')).status_code == 200
+    # Unknown or modern revisions are offered the newest legacy revision, never echoed.
+    assert initialize('2026-07-28') == '2025-11-25'
+    assert initialize('2024-11-05') == '2025-11-25'
+    for version in ('2026-07-28', '2024-11-05', 'nonsense'):
+        response = client.post('/mcp', headers={**headers, 'MCP-Protocol-Version': version}, auth=auth, json=dict(jsonrpc='2.0', id=2, method='tools/list'))
+        assert response.status_code == 400 and response.json()['supported'] == ['2025-11-25', '2025-06-18', '2025-03-26']
     assert client.post('/mcp', headers=headers, auth=auth, json=dict(jsonrpc='2.0', id=1, method='initialize', params={})).json()['error']['code'] == -32602
+
+
+def test_mcp_batching_only_on_the_revision_that_allows_it(client):
+    headers = {'Accept': 'application/json, text/event-stream'}
+    auth = ('admin', 'testpass')
+    batch = [dict(jsonrpc='2.0', id=1, method='ping'), dict(jsonrpc='2.0', id=2, method='ping')]
+    assert len(client.post('/mcp', headers=headers, auth=auth, json=batch).json()) == 2
+    assert len(client.post('/mcp', headers={**headers, 'MCP-Protocol-Version': '2025-03-26'}, auth=auth, json=batch).json()) == 2
+    for version in ('2025-06-18', '2025-11-25'):
+        body = client.post('/mcp', headers={**headers, 'MCP-Protocol-Version': version}, auth=auth, json=batch).json()
+        assert body['error']['code'] == -32600
+
+
+def test_mcp_tool_results_carry_structured_content(client, db):
+    service.store(db, document())
+    headers = {'Accept': 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-11-25'}
+    result = client.post('/mcp', headers=headers, auth=('admin', 'testpass'), json=dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(name='search_transcripts', arguments=dict(query='orchard', podcast_id='p1')))).json()['result']
+    assert result['isError'] is False
+    assert result['structuredContent'] == json.loads(result['content'][0]['text'])
 
 
 def test_unmigrated_feature_503_and_audio_progress_stays_working(client, db):
@@ -461,7 +487,7 @@ def test_unmigrated_feature_503_and_audio_progress_stays_working(client, db):
 
 def test_mcp_modern_metadata_cannot_silently_use_legacy_semantics(client):
     response = client.post('/mcp', auth=('admin', 'testpass'), headers={'Accept': 'application/json, text/event-stream'}, json=dict(jsonrpc='2.0', id=1, method='tools/list', params={'_meta': {'io.modelcontextprotocol/protocolVersion': '2026-07-28'}}))
-    assert response.status_code == 400 and response.json()['detail'] == 'Only legacy 2025-03-26 is supported'
+    assert response.status_code == 400 and response.json()['detail'] == 'Only initialize-based MCP revisions are supported: 2025-11-25, 2025-06-18, 2025-03-26'
 
 
 def test_unmigrated_podcast_deletion_preserves_legacy_behavior(client, db):
