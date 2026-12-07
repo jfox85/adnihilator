@@ -86,6 +86,8 @@ Web service requires: `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `WORKER_API_KEY`, `DAT
 
 Web service optional: `WORKER_STUCK_TIMEOUT_SECONDS` (default 7200) — seconds a claimed job may stay in `processing` without progress before it is auto-recovered.
 
+Mirror mode (web service, optional): `R2_ACCESS_KEY`, `R2_SECRET_KEY`, `R2_BUCKET`, `R2_ENDPOINT` turn on the mirror job; `MIRROR_ENABLED`, `MIRROR_INTERVAL`, `MIRROR_BATCH_SIZE`, `MIRROR_MAX_BYTES`, `MIRROR_MAX_SECONDS` tune it. `PUBLIC_BASE_URL` sets feed links in transformed feed lists; `FEED_TITLE_SUFFIX` is appended to feed titles. See DEPLOYMENT.md → Feed modes.
+
 ## OpenMP Fix
 
 macOS requires `KMP_DUPLICATE_LIB_OK=TRUE` before importing faster-whisper (set in cli.py).

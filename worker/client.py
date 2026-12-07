@@ -125,6 +125,8 @@ class WorkerClient:
         llm_cost_usd: Optional[float] = None,
         detection_source: Optional[str] = None,
         processed_description: Optional[str] = None,
+        keep_segments: Optional[list] = None,
+        processed_audio_size: Optional[int] = None,
     ) -> None:
         """Mark an episode as complete.
 
@@ -167,6 +169,10 @@ class WorkerClient:
             payload["detection_source"] = detection_source
         if processed_description:
             payload["processed_description"] = processed_description
+        if keep_segments is not None:
+            payload["keep_segments"] = [[float(start), float(end)] for start, end in keep_segments]
+        if processed_audio_size is not None:
+            payload["processed_audio_size"] = processed_audio_size
 
         try:
             response = self.client.post(

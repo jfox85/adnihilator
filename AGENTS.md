@@ -255,6 +255,10 @@ Required for web service:
 
 Optional for web service:
 - `WORKER_STUCK_TIMEOUT_SECONDS` (default 7200) — stuck-job recovery timeout
+- `R2_ACCESS_KEY`, `R2_SECRET_KEY`, `R2_BUCKET`, `R2_ENDPOINT` — turn on the mirror job (mirror mode)
+- `MIRROR_ENABLED`, `MIRROR_INTERVAL`, `MIRROR_BATCH_SIZE`, `MIRROR_MAX_BYTES`, `MIRROR_MAX_SECONDS` — mirror job tuning
+- `PUBLIC_BASE_URL` — base for feed links in transformed feed lists
+- `FEED_TITLE_SUFFIX` — appended to every Adnihilator feed title
 
 ### macOS OpenMP Fix
 

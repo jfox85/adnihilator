@@ -30,18 +30,19 @@ class R2Client:
             aws_secret_access_key=secret_key,
         )
 
-    def upload_file(self, local_path: str, key: str) -> None:
+    def upload_file(self, local_path: str, key: str, content_type: str = "audio/mpeg") -> None:
         """Upload a file to R2.
 
         Args:
             local_path: Path to the local file
             key: Object key in R2
+            content_type: MIME type served with the object
         """
         self.client.upload_file(
             local_path,
             self.bucket,
             key,
-            ExtraArgs={"ContentType": "audio/mpeg"},
+            ExtraArgs={"ContentType": content_type},
         )
 
     def get_file_size(self, key: str) -> int:

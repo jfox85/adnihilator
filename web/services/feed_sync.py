@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from adnihilator.redaction import redact_secrets
 
-from ..models import Episode, EpisodeStatus, Podcast
+from ..models import Episode, EpisodeStatus, FeedMode, MirrorStatus, Podcast
 
 
 class FeedSyncError(RuntimeError):
@@ -46,6 +46,25 @@ def parse_duration(duration_str: str | None) -> int | None:
         pass
 
     return None
+
+
+def _enclosure_type(value) -> str | None:
+    """Keep a plausible MIME type from a feed enclosure."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    if not value or len(value) > 100 or "/" not in value or any(c.isspace() for c in value):
+        return None
+    return value
+
+
+def _enclosure_length(value) -> int | None:
+    """Keep a positive byte length from a feed enclosure."""
+    try:
+        length = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return length if 0 < length < 2**31 else None
 
 
 def sync_podcast(db: Session, podcast: Podcast) -> int:
@@ -139,12 +158,16 @@ def _sync_podcast_entries(db: Session, podcast: Podcast) -> int:
         if not guid or guid in existing_guids:
             continue
 
-        # Extract audio URL from enclosures
+        # Extract audio URL, type and length from enclosures
         audio_url = None
+        audio_type = None
+        audio_length = None
         if hasattr(entry, "enclosures") and entry.enclosures:
             for enc in entry.enclosures:
                 if hasattr(enc, "href"):
                     audio_url = enc.href
+                    audio_type = _enclosure_type(enc.get("type"))
+                    audio_length = _enclosure_length(enc.get("length"))
                     break
 
         # Parse published date
@@ -171,9 +194,17 @@ def _sync_podcast_entries(db: Session, podcast: Podcast) -> int:
             description=description,
             duration=duration,
             original_audio_url=audio_url,
+            original_audio_type=audio_type,
+            original_audio_length=audio_length,
             source_url=source_url,
             published_at=published_at,
             status=EpisodeStatus.PENDING.value if podcast.auto_process else EpisodeStatus.SKIPPED.value,
+            # Mirror podcasts copy every new episode; strip podcasts remove its ads instead.
+            mirror_status=(
+                MirrorStatus.PENDING.value
+                if podcast.effective_mode == FeedMode.MIRROR and audio_url
+                else None
+            ),
         )
         db.add(episode)
         existing_guids.add(guid)

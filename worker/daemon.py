@@ -2622,7 +2622,10 @@ range. If you cannot find any clear ad copy, return an empty list."""
                 "ads_removed": stats["time_removed"],
                 "detection_result_path": detection_result_path,
                 "detection_source": detection_source,
+                "processed_audio_size": local_size,
             }
+            if stats.get("keep_segments") is not None:
+                completion_kwargs["keep_segments"] = stats["keep_segments"]
 
             # Shift the description's chapter outline to match the cut audio.
             # Only when cuts came from that same outline: that proves its times

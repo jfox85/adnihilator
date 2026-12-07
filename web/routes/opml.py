@@ -1,8 +1,11 @@
 """OPML import/export routes."""
 
+import os
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from io import BytesIO
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import Response
@@ -10,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..auth import verify_admin
 from ..dependencies import get_db
-from ..models import Podcast
+from ..models import FeedMode, Podcast
 
 
 router = APIRouter(prefix="/opml", tags=["opml"])
@@ -189,3 +192,134 @@ async def export_opml(
             "Content-Disposition": 'attachment; filename="adnihilator-feeds.opml"',
         },
     )
+
+
+MAX_OPML_BYTES = 2 * 1024 * 1024
+_FEED_PATH = re.compile(r"^/feed/([A-Za-z0-9_-]+)\.xml$")
+
+
+def normalize_feed_url(url: str) -> str:
+    """Comparable form of a feed URL.
+
+    Ignores http versus https, host case, a leading www., a default port and a
+    trailing slash, which feed lists often disagree on. Keeps the query, since
+    some private feeds put their key there.
+    """
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return url.strip()
+    host = (parts.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    port = parts.port if parts.port not in (None, 80, 443) else None
+    netloc = f"{host}:{port}" if port else host
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit(("", netloc, path, parts.query, ""))
+
+
+def public_base_url(request: Request) -> str:
+    """Base URL for feed links: PUBLIC_BASE_URL if set, else the request's."""
+    configured = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    return configured or str(request.base_url).rstrip("/")
+
+
+def transform_opml(content: bytes, podcasts: list[Podcast], base_url: str) -> tuple[bytes, list[dict]]:
+    """Rewrite a feed list's URLs to match each podcast's mode.
+
+    Mirror and strip podcasts point at their Adnihilator feed. Passthrough
+    podcasts point at the original feed, so a list that already has an
+    Adnihilator link for one goes back to the source. Feeds Adnihilator doesn't
+    know stay as they are. Folders, titles and other attributes are kept.
+
+    Returns:
+        The new OPML and one entry per feed saying what happened to it.
+
+    Raises:
+        ValueError: If the OPML is malformed.
+    """
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError as e:
+        raise ValueError(f"Invalid XML: {e}")
+    body = root.find("body")
+    if body is None:
+        raise ValueError("OPML missing <body> element")
+
+    by_source = {normalize_feed_url(p.source_rss_url): p for p in podcasts}
+    by_token = {p.feed_token: p for p in podcasts}
+    base_host = normalize_feed_url(base_url + "/x").rsplit("/x", 1)[0]
+    results: list[dict] = []
+
+    for outline in body.iter("outline"):
+        attr = "xmlUrl" if outline.get("xmlUrl") is not None else (
+            "xmlurl" if outline.get("xmlurl") is not None else None
+        )
+        if attr is None:
+            continue
+        url = outline.get(attr) or ""
+        title = outline.get("title") or outline.get("text") or ""
+
+        podcast = by_source.get(normalize_feed_url(url))
+        if podcast is None:
+            normalized = normalize_feed_url(url)
+            if normalized.startswith(base_host + "/"):
+                match = _FEED_PATH.match(normalized[len(base_host):].split("?", 1)[0])
+                if match:
+                    podcast = by_token.get(match.group(1))
+
+        if podcast is None:
+            results.append({"title": title, "old_url": url, "new_url": url, "action": "unknown"})
+            continue
+
+        mode = podcast.effective_mode
+        if mode == FeedMode.PASSTHROUGH:
+            new_url = podcast.source_rss_url
+        else:
+            new_url = f"{base_url}/feed/{podcast.feed_token}.xml"
+        outline.set(attr, new_url)
+        results.append({
+            "title": title or podcast.title or "",
+            "old_url": url,
+            "new_url": new_url,
+            "mode": mode.value,
+            "action": "unchanged" if new_url == url else "rewritten",
+        })
+
+    xml = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode").encode("utf-8")
+    return xml, results
+
+
+@router.post("/transform")
+async def transform_opml_route(
+    request: Request,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_admin),
+):
+    """Turn an exported feed list into one that uses Adnihilator's feeds.
+
+    Upload the OPML from Pocket Casts (or any app). The answer holds the new
+    OPML and a line per feed; import the new file back into the app.
+    Nothing is saved and no podcasts are added.
+    """
+    content = await file.read(MAX_OPML_BYTES + 1)
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(content) > MAX_OPML_BYTES:
+        raise HTTPException(status_code=413, detail="OPML file is too large")
+    if b"<!DOCTYPE" in content[:4096].upper() or b"<!ENTITY" in content.upper():
+        raise HTTPException(status_code=400, detail="OPML with a DOCTYPE or entities isn't supported")
+
+    podcasts = db.query(Podcast).all()
+    try:
+        opml, feeds = transform_opml(content, podcasts, public_base_url(request))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not feeds:
+        raise HTTPException(status_code=400, detail="No feeds found in OPML file")
+
+    counts = {"rewritten": 0, "unchanged": 0, "unknown": 0}
+    for feed in feeds:
+        counts[feed["action"]] += 1
+    return {**counts, "feeds": feeds, "opml": opml.decode("utf-8")}

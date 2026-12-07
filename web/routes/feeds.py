@@ -1,14 +1,16 @@
 """RSS feed routes."""
 
+import os
 from datetime import timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from feedgen.feed import FeedGenerator
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from ..dependencies import get_db
-from ..models import Episode, EpisodeStatus, Podcast
+from ..models import Episode, EpisodeStatus, MirrorStatus, Podcast
 from ..services.r2 import get_audio_url
 
 
@@ -25,6 +27,23 @@ def format_duration(seconds: int | float | None) -> str | None:
     return f"{minutes}:{secs:02d}"
 
 
+def feed_audio(episode: Episode) -> tuple[str, int, str] | None:
+    """The audio an episode's feed entry serves: key, size and type.
+
+    Ad-free audio wins over a mirrored copy. An episode with neither isn't
+    listed. Size is 0 when unknown, which RSS readers accept.
+    """
+    if episode.status == EpisodeStatus.COMPLETE.value and episode.processed_audio_key:
+        return episode.processed_audio_key, episode.processed_audio_size or 0, "audio/mpeg"
+    if episode.mirror_status == MirrorStatus.COMPLETE.value and episode.mirror_audio_key:
+        return (
+            episode.mirror_audio_key,
+            episode.mirror_audio_size or 0,
+            episode.mirror_audio_type or "audio/mpeg",
+        )
+    return None
+
+
 router = APIRouter(tags=["feeds"])
 
 
@@ -39,12 +58,22 @@ async def get_feed(
     if not podcast:
         raise HTTPException(status_code=404, detail="Feed not found")
 
-    # Get completed episodes only
+    # Episodes with ad-free audio or a finished mirror copy. The feed is built
+    # from the database, so episodes stay listed after the show pulls them.
     episodes = (
         db.query(Episode)
         .filter(
             Episode.podcast_id == podcast.id,
-            Episode.status == EpisodeStatus.COMPLETE.value,
+            or_(
+                and_(
+                    Episode.status == EpisodeStatus.COMPLETE.value,
+                    Episode.processed_audio_key.isnot(None),
+                ),
+                and_(
+                    Episode.mirror_status == MirrorStatus.COMPLETE.value,
+                    Episode.mirror_audio_key.isnot(None),
+                ),
+            ),
         )
         .order_by(Episode.published_at.desc())
         .all()
@@ -55,7 +84,8 @@ async def get_feed(
     fg.load_extension("podcast")
 
     # Channel metadata
-    fg.title(podcast.title or "Untitled Podcast")
+    title_suffix = os.environ.get("FEED_TITLE_SUFFIX", "")
+    fg.title((podcast.title or "Untitled Podcast") + title_suffix)
     fg.link(href=podcast.source_rss_url, rel="alternate")
 
     # Use original description if available, otherwise create one
@@ -75,17 +105,21 @@ async def get_feed(
 
     # iTunes-specific channel tags
     fg.podcast.itunes_author(podcast.title or "Unknown")
+    # Keep these personal feeds out of podcast directories and app search.
+    fg.podcast.itunes_block(True)
     if podcast.description:
         fg.podcast.itunes_summary(podcast.description)
 
     for episode in episodes:
+        audio = feed_audio(episode)
+        stripped = bool(audio) and audio[0] == episode.processed_audio_key
         fe = fg.add_entry()
         fe.id(episode.guid)
         fe.title(episode.title or "Untitled Episode")
 
         # Episode description/summary
         # Prefer the description whose chapter times match the processed audio.
-        description = episode.processed_description or episode.description
+        description = (episode.processed_description if stripped else None) or episode.description
         if description:
             fe.description(description)
             fe.podcast.itunes_summary(description)
@@ -98,14 +132,14 @@ async def get_feed(
             fe.pubDate(pub_date)
 
         # Episode duration - use processed duration if available, otherwise original
-        duration = episode.processed_duration or episode.duration
+        duration = (episode.processed_duration if stripped else None) or episode.duration
         if duration:
             fe.podcast.itunes_duration(format_duration(duration))
 
         # Audio enclosure pointing to R2
-        if episode.processed_audio_key:
-            audio_url = get_audio_url(episode.processed_audio_key)
-            fe.enclosure(audio_url, 0, "audio/mpeg")
+        if audio:
+            key, size, audio_type = audio
+            fe.enclosure(get_audio_url(key), str(size), audio_type)
 
     rss_xml = fg.rss_str(pretty=True)
     return Response(content=rss_xml, media_type="application/xml")

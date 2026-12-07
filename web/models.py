@@ -37,6 +37,33 @@ class EpisodeStatus(str, Enum):
     EXPIRED = "expired"
 
 
+class FeedMode(str, Enum):
+    """How a podcast's episodes are served to podcast apps."""
+
+    PASSTHROUGH = "passthrough"  # Keep the original feed; sync for transcripts only.
+    MIRROR = "mirror"  # Copy original audio to R2 untouched and serve it.
+    STRIP = "strip"  # Remove ads from new episodes; mirror the back catalog.
+
+
+class MirrorBackfill(str, Enum):
+    """Which existing episodes a mirror or strip podcast copies to R2."""
+
+    NEW = "new"  # Only episodes that arrive after mirroring was turned on.
+    RECENT = "recent"  # The most recent N episodes, plus new ones.
+    ALL = "all"  # Every episode the feed has ever listed.
+
+
+DEFAULT_MIRROR_BACKFILL_COUNT = 20
+
+
+class MirrorStatus(str, Enum):
+    """Progress of copying one episode's original audio to R2."""
+
+    PENDING = "pending"
+    COMPLETE = "complete"
+    FAILED = "failed"
+
+
 def generate_uuid() -> str:
     """Generate a UUID string."""
     return str(uuid4())
@@ -63,6 +90,12 @@ class Podcast(Base):
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     artwork_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     auto_process: Mapped[bool] = mapped_column(Boolean, default=False)
+    # NULL means a podcast from before feed modes: strip if auto_process else passthrough.
+    feed_mode: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    mirror_backfill: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    mirror_backfill_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # When mirroring was first turned on; "new only" backfill mirrors episodes synced after it.
+    mirror_enabled_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     last_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow
@@ -74,6 +107,26 @@ class Podcast(Base):
     episodes: Mapped[list["Episode"]] = relationship(
         "Episode", back_populates="podcast", cascade="all, delete-orphan"
     )
+
+    @property
+    def effective_mode(self) -> FeedMode:
+        """The podcast's feed mode, deriving one for pre-feed-mode rows."""
+        if self.feed_mode in {mode.value for mode in FeedMode}:
+            return FeedMode(self.feed_mode)
+        return FeedMode.STRIP if self.auto_process else FeedMode.PASSTHROUGH
+
+    @property
+    def effective_backfill(self) -> MirrorBackfill:
+        """The backfill policy, defaulting to recent episodes."""
+        if self.mirror_backfill in {policy.value for policy in MirrorBackfill}:
+            return MirrorBackfill(self.mirror_backfill)
+        return MirrorBackfill.RECENT
+
+    @property
+    def effective_backfill_count(self) -> int:
+        """How many recent episodes a recent backfill copies."""
+        count = self.mirror_backfill_count
+        return count if count is not None and count >= 0 else DEFAULT_MIRROR_BACKFILL_COUNT
 
 
 class Episode(Base):
@@ -103,6 +156,9 @@ class Episode(Base):
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     duration: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # seconds
     original_audio_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Enclosure type and length as the source feed listed them.
+    original_audio_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    original_audio_length: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     source_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # Episode page URL for transcripts
     published_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     status: Mapped[str] = mapped_column(
@@ -120,6 +176,20 @@ class Episode(Base):
     # Description with chapter times remapped to the processed (ad-free) audio.
     # NULL means "use the original description" (no outline, or legacy rows).
     processed_description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Size in bytes of the processed (ad-free) upload.
+    processed_audio_size: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # JSON list of [start, end] spans of the original audio kept by splicing.
+    # Maps positions in the original episode to the processed one.
+    keep_segments_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # Mirror: an untouched copy of the original audio on R2.
+    mirror_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    mirror_audio_key: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    mirror_audio_size: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    mirror_audio_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    mirror_attempts: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    mirror_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    mirrored_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     # LLM Usage Tracking
     llm_provider: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)

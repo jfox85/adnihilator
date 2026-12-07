@@ -1,5 +1,7 @@
 """Worker API routes."""
 
+import json
+import math
 import logging
 import os
 from datetime import datetime, timedelta
@@ -123,6 +125,9 @@ class CompleteRequest(BaseModel):
     llm_cost_usd: Optional[float] = None
     detection_source: Optional[str] = None
     processed_description: Optional[str] = Field(default=None, max_length=200_000)
+    # Spans of the original audio kept by splicing, as [[start, end], ...] seconds.
+    keep_segments: Optional[list[tuple[float, float]]] = Field(default=None, max_length=10_000)
+    processed_audio_size: Optional[int] = Field(default=None, ge=0)
 
 
 class FailRequest(BaseModel):
@@ -215,6 +220,15 @@ async def complete_episode(
     episode.llm_cost_usd = request.llm_cost_usd
     episode.detection_source = request.detection_source
     episode.processed_description = request.processed_description
+    if request.keep_segments is not None:
+        segments = [
+            [float(start), float(end)]
+            for start, end in request.keep_segments
+            if math.isfinite(start) and math.isfinite(end) and 0 <= start <= end
+        ]
+        episode.keep_segments_json = json.dumps(segments)
+    if request.processed_audio_size is not None:
+        episode.processed_audio_size = request.processed_audio_size
     transcript = db.get(EpisodeTranscript, episode_id) if transcripts_ready(db.get_bind()) else None
     if transcript and transcript.state == "processing" and not transcript.active_checksum:
         transcript.state, transcript.last_error = "failed", "persistence_pending"

@@ -51,6 +51,22 @@
                     {{ podcast.last_synced_at|relative_time }}
                     {% endif %}
                 </span>
+                {% set mode = podcast.effective_mode.value %}
+                {% set counts = mirror_counts.get(podcast.id, {}) %}
+                <span class="mirror-progress" id="mirrorProgress-{{ podcast.id }}"
+                      {% if mode == 'passthrough' or not counts %}hidden{% endif %}
+                      title="Episodes copied to cloud storage">
+                    {% if counts %}
+                    Copied {{ counts.get('complete', 0) }}{% if counts.get('pending') %}, {{ counts.get('pending') }} to go{% endif %}{% if counts.get('failed') %}, <a href="#" onclick="retryMirrors('{{ podcast.id }}'); return false;">{{ counts.get('failed') }} failed, retry</a>{% endif %}
+                    {% endif %}
+                </span>
+                <select class="feed-mode-select" aria-label="Feed mode for {{ podcast.title or 'Untitled' }}"
+                        data-current="{{ mode }}"
+                        onchange="setFeedMode('{{ podcast.id }}', this)">
+                    <option value="passthrough" {% if mode == 'passthrough' %}selected{% endif %}>Passthrough</option>
+                    <option value="mirror" {% if mode == 'mirror' %}selected{% endif %}>Mirror</option>
+                    <option value="strip" {% if mode == 'strip' %}selected{% endif %}>Strip ads</option>
+                </select>
                 <button onclick="refreshPodcast('{{ podcast.id }}')" class="btn-refresh">Refresh</button>
                 <button onclick="deletePodcast('{{ podcast.id }}')" class="btn-danger">Delete</button>
             </div>
@@ -119,6 +135,77 @@ function updateLastRefreshed(podcastId, isoTimestamp) {
         elem.textContent = formatRelativeTime(isoTimestamp);
         elem.dataset.timestamp = isoTimestamp;
         elem.title = formatFullTimestamp(isoTimestamp);
+    }
+}
+
+function mirrorProgressText(counts) {
+    const parts = ['Copied ' + (counts.complete || 0)];
+    if (counts.pending) parts.push(counts.pending + ' to go');
+    return parts.join(', ');
+}
+
+function renderMirrorProgress(id, mode, counts) {
+    const elem = document.getElementById('mirrorProgress-' + id);
+    if (!elem) return;
+    const hasCounts = counts && Object.keys(counts).length > 0;
+    elem.hidden = mode === 'passthrough' || !hasCounts;
+    elem.textContent = hasCounts ? mirrorProgressText(counts) : '';
+    if (hasCounts && counts.failed) {
+        elem.append(', ');
+        const link = document.createElement('a');
+        link.href = '#';
+        link.textContent = counts.failed + ' failed, retry';
+        link.addEventListener('click', (e) => { e.preventDefault(); retryMirrors(id); });
+        elem.append(link);
+    }
+}
+
+const BACKFILL_PROMPT = 'Copy which existing episodes to cloud storage?\n' +
+    '  recent = the newest 20 (default)\n' +
+    '  all = the whole back catalog\n' +
+    '  new = none, only episodes from now on\n\n' +
+    'Pocket Casts history only carries over for copied episodes.';
+
+async function setFeedMode(id, select) {
+    const mode = select.value;
+    const previous = select.dataset.current;
+    const body = { mode };
+    if (mode !== 'passthrough') {
+        const answer = prompt(BACKFILL_PROMPT, 'recent');
+        if (answer === null) { select.value = previous; return; }
+        const backfill = answer.trim().toLowerCase();
+        if (!['recent', 'all', 'new'].includes(backfill)) {
+            alert('Please answer recent, all or new.');
+            select.value = previous;
+            return;
+        }
+        body.backfill = backfill;
+    }
+    select.disabled = true;
+    const response = await fetch(`/podcasts/${id}/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    });
+    select.disabled = false;
+    if (response.ok) {
+        const data = await response.json();
+        select.dataset.current = data.feed_mode;
+        select.value = data.feed_mode;
+        renderMirrorProgress(id, data.feed_mode, data.mirror);
+    } else {
+        select.value = previous;
+        alert('Failed to change feed mode');
+    }
+}
+
+async function retryMirrors(id) {
+    const response = await fetch(`/podcasts/${id}/mirror/retry`, { method: 'POST' });
+    if (response.ok) {
+        const data = await response.json();
+        renderMirrorProgress(id, 'mirror', data.mirror);
+    } else {
+        alert('Failed to retry copies');
     }
 }
 
@@ -320,6 +407,19 @@ setInterval(() => {
 .btn-refresh {
     background: var(--action-success);
 }
+.feed-mode-select {
+    padding: 0.35rem 0.5rem;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background: var(--bg-input);
+    color: inherit;
+    font-size: 0.85rem;
+}
+.mirror-progress {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
 .btn-refresh:hover {
     background: #218838;
 }
@@ -413,6 +513,12 @@ setInterval(() => {
         width: 100%;
         gap: 0.75rem;
         margin-top: 0.75rem;
+    }
+
+    .feed-mode-select {
+        width: 100%;
+        height: 48px;
+        font-size: 1rem;
     }
 
     .podcast-item-actions button {
