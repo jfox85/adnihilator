@@ -53,6 +53,15 @@ def _run_sync_once(session_factory) -> bool:
                     f"Feed sync complete: {len(results)} podcasts, "
                     f"{total_added} new episodes, {errors} errors"
                 )
+                try:
+                    from .mirror import mark_all_mirror_candidates
+
+                    queued = mark_all_mirror_candidates(db)
+                    if queued:
+                        logger.info(f"Queued {queued} episodes for mirroring")
+                except Exception as e:
+                    db.rollback()
+                    logger.error(f"Queuing mirror copies failed: {e}")
             except Exception as e:
                 logger.error(f"Feed sync failed: {e}")
             finally:
@@ -143,6 +152,111 @@ class FeedSyncScheduler:
                 pass
             self._task = None
         logger.info("Feed sync scheduler stopped")
+
+
+def _mirror_lock_path() -> Path:
+    """Lock file so only one web worker process mirrors at a time."""
+    return _lock_path().with_name("mirror.lock")
+
+
+def _run_mirror_once(session_factory, store, batch_size: int) -> Optional[dict]:
+    """Mirror one batch unless another process is already mirroring.
+
+    Returns:
+        The batch result, or None if another process held the lock.
+    """
+    from .mirror import run_mirror_batch
+
+    path = _mirror_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        try:
+            db = session_factory()
+            try:
+                result = run_mirror_batch(db, store, limit=batch_size)
+                if result["mirrored"] or result["failed"]:
+                    logger.info(f"Mirror batch: {result['mirrored']} copied, {result['failed']} failed")
+                return result
+            finally:
+                db.close()
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
+class MirrorScheduler:
+    """Background loop that copies queued episodes' audio to R2.
+
+    Keeps going while there is work (one batch after another) and sleeps for
+    ``interval_seconds`` once the queue is empty.
+    """
+
+    def __init__(self, session_factory, store, interval_seconds: int = 300, batch_size: int = 3):
+        self.session_factory = session_factory
+        self.store = store
+        self.interval_seconds = interval_seconds
+        self.batch_size = batch_size
+        self._task: Optional[asyncio.Task] = None
+        self._running = False
+
+    async def _run_loop(self) -> None:
+        await asyncio.sleep(random.randint(30, 120))
+        while self._running:
+            busy = False
+            try:
+                result = await asyncio.to_thread(
+                    _run_mirror_once, self.session_factory, self.store, self.batch_size
+                )
+                busy = bool(result and (result["mirrored"] or result["failed"]))
+            except Exception as e:
+                logger.error(f"Unexpected error in mirror batch: {e}")
+            await asyncio.sleep(5 if busy else self.interval_seconds)
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._run_loop())
+        logger.info("Mirror scheduler started")
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+
+def create_mirror_scheduler(session_factory) -> Optional[MirrorScheduler]:
+    """Create the mirror loop when the web service has R2 write credentials.
+
+    Environment variables:
+        R2_ACCESS_KEY, R2_SECRET_KEY, R2_BUCKET, R2_ENDPOINT: required to mirror
+        MIRROR_ENABLED: set to "false" to disable (default: true)
+        MIRROR_INTERVAL: idle wait in seconds between queue checks (default: 300)
+        MIRROR_BATCH_SIZE: episodes per batch (default: 3)
+    """
+    if os.getenv("MIRROR_ENABLED", "true").lower() == "false":
+        logger.info("Mirroring disabled via MIRROR_ENABLED=false")
+        return None
+    from .mirror import store_from_env
+
+    store = store_from_env()
+    if store is None:
+        logger.info("Mirroring off: R2 write credentials are not set for the web service")
+        return None
+    return MirrorScheduler(
+        session_factory,
+        store,
+        interval_seconds=int(os.getenv("MIRROR_INTERVAL", "300")),
+        batch_size=int(os.getenv("MIRROR_BATCH_SIZE", "3")),
+    )
 
 
 def create_scheduler(session_factory) -> FeedSyncScheduler:

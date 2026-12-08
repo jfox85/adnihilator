@@ -3,15 +3,18 @@
 import re
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..dependencies import get_db
 from ..auth import verify_admin
-from ..models import Podcast
+from ..models import FeedMode, MirrorBackfill, Podcast
+from ..services import mirror
 
 router = APIRouter(prefix="/podcasts", tags=["podcasts"])
 
@@ -64,10 +67,69 @@ async def list_podcasts(
             "source_rss_url": p.source_rss_url,
             "feed_token": p.feed_token,
             "auto_process": p.auto_process,
+            "feed_mode": p.effective_mode.value,
+            "mirror_backfill": p.effective_backfill.value,
+            "mirror_backfill_count": p.effective_backfill_count,
+            "mirror": mirror.mirror_counts(db, p.id),
             "created_at": p.created_at.isoformat(),
         }
         for p in podcasts
     ]
+
+
+class FeedModeRequest(BaseModel):
+    """Body for changing a podcast's feed mode."""
+
+    mode: FeedMode
+    backfill: Optional[MirrorBackfill] = None
+    backfill_count: Optional[int] = Field(default=None, ge=0, le=10_000)
+
+
+def _mode_payload(db: Session, podcast: Podcast, queued: int = 0) -> dict:
+    return {
+        "feed_mode": podcast.effective_mode.value,
+        "auto_process": podcast.auto_process,
+        "mirror_backfill": podcast.effective_backfill.value,
+        "mirror_backfill_count": podcast.effective_backfill_count,
+        "mirror": mirror.mirror_counts(db, podcast.id),
+        "queued": queued,
+    }
+
+
+@router.post("/{podcast_id}/mode")
+def set_podcast_mode(
+    podcast_id: str,
+    body: FeedModeRequest,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_admin),
+):
+    """Set a podcast's feed mode: passthrough, mirror or strip.
+
+    Mirror and strip queue back-catalog copies by the backfill policy; the
+    mirror job on the server does the copying.
+    """
+    podcast = db.query(Podcast).filter_by(id=podcast_id).first()
+    if not podcast:
+        raise HTTPException(status_code=404, detail="Podcast not found")
+    queued = mirror.set_feed_mode(
+        db, podcast, body.mode, backfill=body.backfill, backfill_count=body.backfill_count
+    )
+    db.refresh(podcast)
+    return _mode_payload(db, podcast, queued)
+
+
+@router.post("/{podcast_id}/mirror/retry")
+def retry_podcast_mirrors(
+    podcast_id: str,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_admin),
+):
+    """Requeue a podcast's failed mirror copies."""
+    podcast = db.query(Podcast).filter_by(id=podcast_id).first()
+    if not podcast:
+        raise HTTPException(status_code=404, detail="Podcast not found")
+    count = mirror.retry_failed_mirrors(db, podcast_id)
+    return {"requeued": count, "mirror": mirror.mirror_counts(db, podcast_id)}
 
 
 # Feed-sync routes are plain `def` so FastAPI runs their blocking network and
@@ -284,10 +346,16 @@ async def toggle_auto_process(
     if not podcast:
         raise HTTPException(status_code=404, detail="Podcast not found")
 
-    podcast.auto_process = not podcast.auto_process
-    db.commit()
+    # Auto-process is the strip mode's switch: turning it on means strip, and
+    # turning it off leaves a strip podcast as passthrough. A mirror podcast
+    # already has it off, so turning it on moves that podcast to strip.
+    if podcast.auto_process:
+        new_mode = FeedMode.PASSTHROUGH
+    else:
+        new_mode = FeedMode.STRIP
+    mirror.set_feed_mode(db, podcast, new_mode)
 
-    return {"auto_process": podcast.auto_process}
+    return {"auto_process": podcast.auto_process, "feed_mode": podcast.effective_mode.value}
 
 
 @router.get("/{podcast_id}/episodes/status")
@@ -311,6 +379,8 @@ async def get_episode_statuses(
 
     return {
         "auto_process": podcast.auto_process,
+        "feed_mode": podcast.effective_mode.value,
+        "mirror": mirror.mirror_counts(db, podcast_id),
         "episodes": {
             ep.id: {
                 "status": ep.status,
@@ -322,7 +392,66 @@ async def get_episode_statuses(
                 "llm_cost_usd": float(ep.llm_cost_usd) if ep.llm_cost_usd is not None else None,
                 "llm_model": ep.llm_model,
                 "detection_source": ep.detection_source,
+                "mirror_status": ep.mirror_status,
             }
             for ep in episodes
         },
+    }
+
+
+@router.get("/{podcast_id}/cutmap")
+def get_cut_map(
+    podcast_id: str,
+    db: Session = Depends(get_db),
+    _: None = Depends(verify_admin),
+):
+    """Episodes in this podcast's feed, with how their audio maps to the original.
+
+    The Pocket Casts history script uses it to carry listening positions
+    over: a stripped episode's position moves back by the ads cut before it.
+    ``keep_segments`` is null for episodes stripped before cut maps were
+    saved; the script then scales by duration and says so.
+    """
+    import json
+
+    from ..models import Episode, EpisodeStatus
+    from .feeds import feed_audio
+
+    podcast = db.query(Podcast).filter_by(id=podcast_id).first()
+    if not podcast:
+        raise HTTPException(status_code=404, detail="Podcast not found")
+
+    episodes = (
+        db.query(Episode)
+        .filter(Episode.podcast_id == podcast_id)
+        .order_by(Episode.published_at.desc())
+        .all()
+    )
+    rows = []
+    for ep in episodes:
+        audio = feed_audio(ep)
+        if audio is None:
+            continue
+        stripped = audio[0] == ep.processed_audio_key and ep.status == EpisodeStatus.COMPLETE.value
+        keep = None
+        if stripped and ep.keep_segments_json:
+            try:
+                keep = json.loads(ep.keep_segments_json)
+            except ValueError:
+                keep = None
+        rows.append({
+            "guid": ep.guid,
+            "title": ep.title,
+            "published_at": ep.published_at.isoformat() if ep.published_at else None,
+            "stripped": stripped,
+            "original_duration": ep.duration,
+            "processed_duration": ep.processed_duration if stripped else None,
+            "ads_removed_seconds": ep.ads_removed_seconds if stripped else None,
+            "keep_segments": keep,
+        })
+    return {
+        "podcast_id": podcast.id,
+        "title": podcast.title,
+        "feed_mode": podcast.effective_mode.value,
+        "episodes": rows,
     }

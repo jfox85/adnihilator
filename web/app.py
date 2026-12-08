@@ -23,7 +23,7 @@ from .auth import (
 from .database import get_engine, init_db, get_session_factory
 from .dependencies import get_db
 from .routes import podcasts, api, feeds, opml, transcripts, transcript_ui, transcript_mcp
-from .services.scheduler import create_scheduler
+from .services.scheduler import create_mirror_scheduler, create_scheduler
 from . import dependencies
 from .values import finite_nonnegative_number
 
@@ -80,12 +80,17 @@ async def lifespan(app: FastAPI):
     scheduler = create_scheduler(dependencies.SessionFactory)
     if scheduler:
         scheduler.start()
+    mirror_scheduler = create_mirror_scheduler(dependencies.SessionFactory)
+    if mirror_scheduler:
+        mirror_scheduler.start()
 
     yield
 
-    # Stop the scheduler on shutdown
+    # Stop the schedulers on shutdown
     if scheduler:
         await scheduler.stop()
+    if mirror_scheduler:
+        await mirror_scheduler.stop()
 
 
 app = FastAPI(
@@ -183,7 +188,19 @@ async def index(
     """Dashboard home page."""
     from .models import Podcast
 
+    from sqlalchemy import func as sa_func
+
+    from .models import Episode
+
     podcasts = db.query(Podcast).order_by(Podcast.created_at.desc()).all()
+    mirror_counts: dict[str, dict[str, int]] = {}
+    for podcast_id, mirror_status, count in (
+        db.query(Episode.podcast_id, Episode.mirror_status, sa_func.count(Episode.id))
+        .filter(Episode.mirror_status.isnot(None))
+        .group_by(Episode.podcast_id, Episode.mirror_status)
+        .all()
+    ):
+        mirror_counts.setdefault(podcast_id, {})[mirror_status] = count
 
     return templates.TemplateResponse(
         request,
@@ -191,6 +208,7 @@ async def index(
         {
             "title": "Dashboard",
             "podcasts": podcasts,
+            "mirror_counts": mirror_counts,
         },
     )
 

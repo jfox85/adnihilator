@@ -263,6 +263,8 @@
                 <button type="button" class="tools-import" onclick="document.getElementById('opmlImport').click()">Import OPML…</button>
                 <input type="file" id="opmlImport" accept=".opml,.xml" onchange="importOPML(this)">
                 <a href="/opml/export" download>Export OPML</a>
+                <button type="button" class="tools-import" onclick="document.getElementById('opmlTransform').click()" title="Upload your podcast app's feed list and get it back with Adnihilator links for mirrored and ad-stripped podcasts">Transform feed list…</button>
+                <input type="file" id="opmlTransform" accept=".opml,.xml" onchange="transformOPML(this)">
             </div>
         </div>
     </div>
@@ -294,6 +296,33 @@
             setToolsMenuOpen(false);
         }
     });
+
+    async function transformOPML(input) {
+        if (!input.files.length) return;
+        const formData = new FormData();
+        formData.append('file', input.files[0]);
+        try {
+            const response = await fetch('/opml/transform', { method: 'POST', body: formData });
+            const data = await response.json();
+            if (response.ok) {
+                const blob = new Blob([data.opml], { type: 'application/xml' });
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(blob);
+                link.download = 'adnihilator-transformed.opml';
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                URL.revokeObjectURL(link.href);
+                alert(`Feed list ready: ${data.rewritten} link(s) changed, ` +
+                      `${data.unchanged} already right, ${data.unknown} not in Adnihilator (left as is).`);
+            } else {
+                alert('Transform failed: ' + (data.detail || 'Unknown error'));
+            }
+        } catch (e) {
+            alert('Transform failed: ' + e.message);
+        }
+        input.value = '';
+    }
 
     async function importOPML(input) {
         if (!input.files.length) return;

@@ -200,6 +200,38 @@ def test_complete_stores_remapped_description(client):
     assert get_episode_from_db(episode_id)["processed_description"] == "(00:00) – Intro\n(01:32) – Topic"
 
 
+def test_complete_stores_cut_map_and_size(client):
+    """The kept spans and upload size are saved for history migration and feeds."""
+    import json
+
+    podcast_id = create_test_podcast(client)
+    episode_id = create_test_episode(client, podcast_id, status=EpisodeStatus.PROCESSING)
+
+    response = client.post(
+        f"/api/queue/{episode_id}/complete",
+        headers={"X-Worker-API-Key": "test-worker-key"},
+        json={
+            "processed_audio_key": f"{podcast_id}/{episode_id}.mp3",
+            "processed_duration": 3540.0,
+            "ads_removed_seconds": 60.0,
+            "keep_segments": [[0, 100], [160, 3600], [50, 10]],
+            "processed_audio_size": 4242,
+        },
+    )
+    assert response.status_code == 200
+
+    from web.dependencies import SessionFactory
+    from web.models import Episode
+
+    db = SessionFactory()
+    try:
+        ep = db.get(Episode, episode_id)
+        assert json.loads(ep.keep_segments_json) == [[0.0, 100.0], [160.0, 3600.0]]
+        assert ep.processed_audio_size == 4242
+    finally:
+        db.close()
+
+
 def test_fail_episode(client):
     """Test marking an episode as failed."""
     podcast_id = create_test_podcast(client)

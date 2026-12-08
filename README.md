@@ -61,6 +61,9 @@ AdNihilator specifically looks for ads in common placement zones:
 - Auto-process new episodes with a worker daemon
 - Generate ad-free RSS feeds for podcast apps
 - Store processed audio on Cloudflare R2
+- Per-podcast feed modes: passthrough, mirror (a copy of the original audio on R2) or strip ads
+- Transform a podcast app's exported feed list to point at Adnihilator feeds
+- Carry Pocket Casts listening history to the new feeds (`scripts/pocketcasts_migrate.py`)
 
 ### Detection Capabilities
 - **Gemini audio detection**: Direct audio analysis without transcription (fastest)

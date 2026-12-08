@@ -73,7 +73,26 @@ def init_db(engine=None):
 # Additive, nullable columns that create_all() cannot add to existing tables.
 # Only plain nullable additions belong here; anything else needs a migration.
 _ADDITIVE_COLUMNS = {
-    "episodes": {"processed_description": "TEXT"},
+    "podcasts": {
+        "feed_mode": "VARCHAR(20)",
+        "mirror_backfill": "VARCHAR(20)",
+        "mirror_backfill_count": "INTEGER",
+        "mirror_enabled_at": "DATETIME",
+    },
+    "episodes": {
+        "processed_description": "TEXT",
+        "original_audio_type": "VARCHAR(100)",
+        "original_audio_length": "INTEGER",
+        "processed_audio_size": "INTEGER",
+        "keep_segments_json": "TEXT",
+        "mirror_status": "VARCHAR(20)",
+        "mirror_audio_key": "TEXT",
+        "mirror_audio_size": "INTEGER",
+        "mirror_audio_type": "VARCHAR(100)",
+        "mirror_attempts": "INTEGER",
+        "mirror_error": "TEXT",
+        "mirrored_at": "DATETIME",
+    },
 }
 
 

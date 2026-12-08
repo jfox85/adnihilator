@@ -59,6 +59,8 @@ rely on it.
 | `API_URL` | worker | `scripts/run-worker.sh` on the Mac |
 | `R2_ACCESS_KEY`, `R2_SECRET_KEY` | worker | `scripts/run-worker.sh` on the Mac; issued in Cloudflare dashboard → R2 → Manage API tokens |
 | `R2_BUCKET`, `R2_ENDPOINT` | worker | `scripts/run-worker.sh` on the Mac |
+| `R2_ACCESS_KEY`, `R2_SECRET_KEY`, `R2_BUCKET`, `R2_ENDPOINT` | web service, only for mirror mode | `/etc/adnihilator/env` on the VPS. Without them the mirror job doesn't start. A token scoped to the `adnihilator` bucket with Object Read & Write is enough |
+| `PUBLIC_BASE_URL` | web service (optional) | `/etc/adnihilator/env` on the VPS. Base for feed links in a transformed feed list, e.g. `https://pods.example.com`; defaults to the request's address |
 | `OPENAI_API_KEY` | worker | `scripts/run-worker.sh` on the Mac |
 | `GEMINI_API_KEY` | worker (only when Gemini detection is enabled in `adnihilator.toml`) | `scripts/run-worker.sh` on the Mac |
 
@@ -123,6 +125,48 @@ Cloudflare dashboard → R2 → `adnihilator` → Settings → Public access.
 `scripts/run-worker.sh` on the Mac.
 
 Processed audio stored as: `{podcast_id}/{episode_id}.mp3`
+Mirrored audio stored as: `{podcast_id}/mirror/{episode_id}.{ext}` (the source's own format)
+
+`r2.dev` addresses are rate-limited and meant for development. For feeds a
+podcast app streams from, connect a custom domain to the bucket in Cloudflare
+(R2 → `adnihilator` → Settings → Custom Domains) and set `R2_PUBLIC_URL` to it.
+Leave `r2.dev` access on afterward: podcast apps keep the audio link they first
+saw, so episodes already in an app keep playing from the old address.
+
+## Feed modes
+
+Each podcast has a mode, set from the dashboard's dropdown:
+
+| Mode | What its Adnihilator feed serves | Who does the work |
+|------|----------------------------------|-------------------|
+| Passthrough | Nothing new; use the original feed. The feed list transformer leaves (or puts back) the original URL | — |
+| Mirror | An untouched copy of each episode on R2 | The web service's mirror job, every 5 minutes, a few episodes at a time |
+| Strip ads | Ad-free audio for new episodes (auto-process on); the back catalog is mirrored so listening history can move over | The Mac worker for stripping; the mirror job for the back catalog |
+
+Podcasts that existed before modes keep their behavior: auto-process on means
+Strip ads, off means Passthrough.
+
+Turning on Mirror or Strip asks how much of the back catalog to copy: the
+newest 20 (default), all, or none. Mirror job settings: `MIRROR_ENABLED`
+(default true), `MIRROR_INTERVAL` (seconds, default 300), `MIRROR_BATCH_SIZE`
+(default 3), `MIRROR_MAX_BYTES` (default 1 GiB), `MIRROR_MAX_SECONDS` (default
+1800). A copy that fails three times shows as failed on the dashboard, with a
+retry link.
+
+Every Adnihilator feed carries `<itunes:block>yes</itunes:block>` so directories
+don't list it. Set `FEED_TITLE_SUFFIX` (e.g. ` (Adnihilator)`) to tell the two
+feeds apart in a podcast app.
+
+### Moving a podcast app to Adnihilator feeds
+
+1. Set modes on the dashboard.
+2. Export your feed list from the app (Pocket Casts: Profile → Settings →
+   Import & Export → Export podcasts).
+3. Tools → Transform feed list…, pick the file, and import the downloaded
+   `adnihilator-transformed.opml` back into the app.
+4. Carry listening history over per podcast with
+   `scripts/pocketcasts_migrate.py` (dry run first), then unsubscribe from the
+   old feed in the app.
 
 ## Database Schema
 
