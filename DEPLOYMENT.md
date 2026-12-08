@@ -52,15 +52,15 @@ rely on it.
 
 | Value | Used by | Where the real value lives |
 |-------|---------|----------------------------|
-| `ADMIN_USERNAME`, `ADMIN_PASSWORD` | web service | `/etc/adnihilator/env` on the VPS (systemd `EnvironmentFile`) |
-| `WORKER_API_KEY` | web service **and** worker (must match) | `/etc/adnihilator/env` on the VPS; `scripts/run-worker.sh` on the Mac |
-| `R2_PUBLIC_URL` | web service | `/etc/adnihilator/env` on the VPS |
-| `DATABASE_PATH` | web service | `/etc/adnihilator/env` on the VPS |
+| `ADMIN_USERNAME`, `ADMIN_PASSWORD` | web service | `/etc/adnihilator/worker.env` on the VPS (systemd `EnvironmentFile`) |
+| `WORKER_API_KEY` | web service **and** worker (must match) | `/etc/adnihilator/worker.env` on the VPS; `scripts/run-worker.sh` on the Mac |
+| `R2_PUBLIC_URL` | web service | `/etc/adnihilator/worker.env` on the VPS |
+| `DATABASE_PATH` | web service | `/etc/adnihilator/worker.env` on the VPS |
 | `API_URL` | worker | `scripts/run-worker.sh` on the Mac |
 | `R2_ACCESS_KEY`, `R2_SECRET_KEY` | worker | `scripts/run-worker.sh` on the Mac; issued in Cloudflare dashboard → R2 → Manage API tokens |
 | `R2_BUCKET`, `R2_ENDPOINT` | worker | `scripts/run-worker.sh` on the Mac |
-| `R2_ACCESS_KEY`, `R2_SECRET_KEY`, `R2_BUCKET`, `R2_ENDPOINT` | web service, only for mirror mode | `/etc/adnihilator/env` on the VPS. Without them the mirror job doesn't start. A token scoped to the `adnihilator` bucket with Object Read & Write is enough |
-| `PUBLIC_BASE_URL` | web service (optional) | `/etc/adnihilator/env` on the VPS. Base for feed links in a transformed feed list, e.g. `https://pods.example.com`; defaults to the request's address |
+| `R2_ACCESS_KEY`, `R2_SECRET_KEY`, `R2_BUCKET`, `R2_ENDPOINT` | web service, only for mirror mode | `/etc/adnihilator/worker.env` on the VPS. Without them the mirror job doesn't start. A token scoped to the `adnihilator` bucket with Object Read & Write is enough |
+| `PUBLIC_BASE_URL` | web service (optional) | `/etc/adnihilator/worker.env` on the VPS. Base for feed links in a transformed feed list, e.g. `https://pods.example.com`; defaults to the request's address |
 | `OPENAI_API_KEY` | worker | `scripts/run-worker.sh` on the Mac |
 | `GEMINI_API_KEY` | worker (only when Gemini detection is enabled in `adnihilator.toml`) | `scripts/run-worker.sh` on the Mac |
 
@@ -84,7 +84,7 @@ systemctl restart adnihilator
 journalctl -u adnihilator -f
 ```
 
-**Environment file:** `/etc/adnihilator/env` (all web-service secrets; see table above)
+**Environment file:** `/etc/adnihilator/worker.env` (all web-service secrets; see table above)
 
 **nginx:** Reverse proxy on port 443, forwards to uvicorn on 127.0.0.1:8001
 
@@ -119,7 +119,7 @@ Rosetta. That hasn't been tested.
 The real value is `R2_ENDPOINT` in `scripts/run-worker.sh` on the Mac. The
 account ID is also shown in Cloudflare dashboard → R2 → Overview.
 **Public URL:** `https://pub-<BUCKET_PUBLIC_ID>.r2.dev`. The real value is
-`R2_PUBLIC_URL` in `/etc/adnihilator/env` on the VPS. It's also shown in
+`R2_PUBLIC_URL` in `/etc/adnihilator/worker.env` on the VPS. It's also shown in
 Cloudflare dashboard → R2 → `adnihilator` → Settings → Public access.
 **Credentials:** `R2_ACCESS_KEY` / `R2_SECRET_KEY` live only in
 `scripts/run-worker.sh` on the Mac.
@@ -294,7 +294,7 @@ The web service self-heals this: on every `/api/queue/claim`, episodes stuck in
   a poison episode from being requeued forever.
 - Default timeout: 2 hours.
 - Override with the `WORKER_STUCK_TIMEOUT_SECONDS` env var on the web service
-  (set in `/etc/adnihilator/env`, then `systemctl restart adnihilator`).
+  (set in `/etc/adnihilator/worker.env`, then `systemctl restart adnihilator`).
   Values are clamped to 1s..30d; invalid values fall back to the default.
 
 Manual reset is still available via the "Reset an episode to pending" query above.
