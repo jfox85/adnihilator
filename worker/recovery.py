@@ -16,8 +16,6 @@ from pathlib import Path
 from typing import Callable, Iterator
 from urllib.parse import urljoin, urlsplit
 
-from adnihilator.external_transcript import (extract_transcript_url, parse_lexfridman_transcript,
-                                           parse_substack_transcript)
 from adnihilator.models import TranscriptSegment
 
 AUDIO_MAX_BYTES = 512 * 1024 * 1024
@@ -152,6 +150,11 @@ def download_audio(url: str, path: Path, heartbeat: Callable[[], None]) -> None:
 
 def fetch_external(url: str, heartbeat: Callable[[], None]) -> list[TranscriptSegment] | None:
     """Bound both page and extracted transcript fetch under one 30-second budget."""
+    # Imported here so the web service's mirror job, which only uses fetch(),
+    # doesn't need the transcript parsers' dependencies (beautifulsoup4).
+    from adnihilator.external_transcript import (extract_transcript_url, parse_lexfridman_transcript,
+                                               parse_substack_transcript)
+
     deadline = time.monotonic() + EXTERNAL_MAX_SECONDS
     def read(target: str) -> bytes:
         content = bytearray()
