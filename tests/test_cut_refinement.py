@@ -41,3 +41,41 @@ class TestEditorialReturn:
             segment(20, "Visit example.com"),
             segment(25, "Many thanks to our sponsor Example."),
         ]) == spans
+
+
+def spot(start: float) -> list[TranscriptSegment]:
+    """Build a multi-line commercial with a specific offer."""
+    return [
+        segment(start, "You can now get the full product delivered directly to your home."),
+        segment(start + 5, "Pick your delivery date and choose your favorite colors from our catalog."),
+        segment(start + 10, "Save on your first order when you use promo code garden."),
+        segment(start + 15, "Visit example.com for details."),
+    ]
+
+
+class TestRepeatedCopy:
+    """Only repeat a confirmed commercial with independent local evidence."""
+
+    def test_recovers_repeat_with_asr_variation(self) -> None:
+        """Match the local timing without copying the source cut length."""
+        second = spot(200)
+        second[1].text = second[1].text.replace("colors", "colours")
+        lines = spot(0) + [segment(25, "A different commercial.")] + second
+        spans = refine_cuts([cut(0, 30)], lines)
+        assert [(s.start, s.end) for s in spans] == [(0, 30), (200, 220)]
+        assert refine_cuts(spans, lines) == spans
+
+    def test_no_unapproved_seed_or_repeated_editorial(self) -> None:
+        """Repeated shows and low confidence cuts cannot seed new deletions."""
+        low = cut(0, 20).model_copy(update={"confidence": 0.2})
+        lines = spot(0) + spot(200)
+        assert refine_cuts([low], lines) == [low]
+        for line in lines:
+            line.text = line.text.replace("promo code", "our blog")
+        assert refine_cuts([cut(0, 20)], lines) == [cut(0, 20)]
+
+    def test_never_bridge_unmatched_editorial(self) -> None:
+        """Two pieces of a spot cannot authorize deleting discussion between."""
+        lines = spot(0) + spot(200)
+        lines[5] = segment(205, "My take on this week's news.")
+        assert refine_cuts([cut(0, 20)], lines) == [cut(0, 20)]
