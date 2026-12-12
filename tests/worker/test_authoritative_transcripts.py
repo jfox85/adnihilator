@@ -348,3 +348,26 @@ class TestOptionalTranscriptNeighbors:
                 )
         assert canary not in str(caught.value)
         assert canary not in "".join(traceback.format_exception(caught.value))
+
+
+class TestRefinement:
+    """Exercise the final review handoff in the real parallel pipeline."""
+
+    def test_rejected_candidate_cannot_return(self, worker: WorkerDaemon) -> None:
+        """Pass unapproved input intervals through to the transcript guard."""
+        worker.config.llm.provider = "none"
+        worker.config.gemini.enabled = True
+        worker.config.detection.parallel_enabled = True
+        detector = GeminiAudioClient("synthetic-provider", model="gemini-2.5-flash")
+        detector._client = google_sdk(google_response({"ads": []}))
+        worker._get_gemini_client.return_value = detector
+        rejected = AdSpan(start=80, end=110, confidence=0.9, reason="discussion")
+        accepted = AdSpan(start=10, end=50, confidence=0.9, reason="commercial")
+        with (
+            pipeline(worker, "whisper", transcript()),
+            patch.object(worker, "_llm_merge_candidates", return_value=([accepted, rejected], None)),
+            patch.object(worker, "_final_llm_review", return_value=([accepted], None)),
+            patch("worker.daemon.refine_cuts", return_value=[accepted]) as refine,
+        ):
+            worker.process_job(job())
+        assert refine.call_args.kwargs["vetoes"] == [rejected]
