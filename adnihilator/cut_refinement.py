@@ -97,8 +97,70 @@ def _repeat_spans(spans: list[AdSpan], lines: list[TranscriptSegment]) -> list[A
     return found
 
 
+_INTRO = re.compile(r"\b(?:brought to you by|sponsored by) ([\w -]+)[.!]?$", re.I)
+_BREAK = re.compile(
+    r"\b(?:back to (?:our|the)|welcome back|we're back|after (?:this|the break)|"
+    r"take a break|brought to you by|sponsored by|our next sponsor)\b", re.I,
+)
+
+
+def _continuous_read(left: AdSpan, right: AdSpan, lines: list[TranscriptSegment]) -> bool:
+    """Require two approved edges, a matching offer and sustained brand evidence."""
+    if (min(left.confidence, right.confidence) < 0.35 or left.end >= right.start
+            or not 120 <= right.end - left.start <= 240
+            or "editorial_return" in left.sources):
+        return False
+    block = [line for line in lines if left.start <= line.start < right.end]
+    for pos, line in enumerate(block):
+        if line.start >= left.end:
+            break
+        match = _INTRO.search(line.text.strip())
+        if not match:
+            continue
+        name = match[1].lower().strip()
+        domain = re.sub(r"[ -]", "", name)
+        if len(domain) < 5:
+            return False
+        mention = re.compile(r"\b" + r"[ -]*".join(map(re.escape, name.split())) + r"\b", re.I)
+        url = re.compile(r"\b" + re.escape(domain) + r"\.com\b", re.I)
+        last_brand = cursor = line.end
+        evidence = 0
+        for part in block[pos + 1:]:
+            text = part.text.strip()
+            if (part.start - cursor > 5 or part.start - last_brand > 55
+                    or _BREAK.search(text) or _RETURN.search(text)):
+                return False
+            cursor = max(cursor, part.end)
+            if (part.start >= right.start and part.end <= right.end
+                    and url.search(text) and re.search(r"\b(?:save|discount|off|code)\b", text, re.I)):
+                return evidence >= 2
+            if mention.search(text):
+                if left.end <= part.start < right.start:
+                    evidence += 1
+                last_brand = part.end
+        return False
+    return False
+
+
+def _restore_reads(spans: list[AdSpan], lines: list[TranscriptSegment]) -> list[AdSpan]:
+    result = []
+    for span in spans:
+        if result and _continuous_read(result[-1], span, lines):
+            first = result.pop()
+            span = first.model_copy(update={
+                "end": span.end,
+                "confidence": min(first.confidence, span.confidence),
+                "sources": list(dict.fromkeys([*first.sources, *span.sources, "continuous_read"])),
+                "reason": "Continuous sponsor read through matching offer",
+            })
+        result.append(span)
+    return result
+
+
 def refine_cuts(spans: list[AdSpan], segments: list[TranscriptSegment]) -> list[AdSpan]:
     """Protect host returns and recover repeated approved commercials."""
     lines = sorted(segments, key=lambda line: line.start)
     trimmed = [_trim_return(span, lines) for span in spans]
-    return sorted(trimmed + _repeat_spans(trimmed, lines), key=lambda span: span.start)
+    ordered = sorted(trimmed, key=lambda span: span.start)
+    return sorted(_restore_reads(ordered, lines) + _repeat_spans(ordered, lines),
+                  key=lambda span: span.start)
