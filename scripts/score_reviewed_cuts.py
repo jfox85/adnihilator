@@ -48,16 +48,20 @@ def score(path: Path, case: dict, *, refine: bool = False) -> None:
         raise ValueError(f"Transcript changed for {path}. Recheck labels before scoring.")
 
     result = DetectionResult.model_validate(data)
+
     def intervals(spans: list[AdSpan]) -> list[Interval]:
         return [(s.start, s.end) for s in plan_cuts(spans, result.duration, result.segments)]
 
     print(case["title"])
     cuts = intervals(result.ad_spans)
     if refine:
-        if result.model_info.get("detection_source") != "parallel" or result.model_info.get("cut_refinement"):
+        if result.model_info.get("detection_source") != "parallel" or result.model_info.get(
+            "cut_refinement"
+        ):
             raise ValueError("Expected an unrefined parallel artifact")
-        vetoes = [AdSpan(start=a, end=b, confidence=0, reason="review veto")
-                  for a, b in case["vetoes"]]
+        vetoes = [
+            AdSpan(start=a, end=b, confidence=0, reason="review veto") for a, b in case["vetoes"]
+        ]
         spans = refine_cuts(result.ad_spans, result.segments, vetoes=vetoes)
         baseline, cuts = cuts, intervals(spans)
         ads = [(result.segments[a].start, result.segments[b].end) for a, b in case["remove"]]
@@ -89,9 +93,15 @@ def main() -> None:
     """Score saved detection results from the specified artifact root."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path)
-    parser.add_argument("--cases", type=Path, default=Path(__file__).with_name("reviewed_cuts.json"),
-                        help="Private JSON labels with artifact path, title, segments_sha256 and inclusive remove/keep index pairs")
-    parser.add_argument("--refine", action="store_true", help="Replay refinement on pre-change parallel results")
+    parser.add_argument(
+        "--cases",
+        type=Path,
+        default=Path(__file__).with_name("reviewed_cuts.json"),
+        help="Private JSON labels with artifact path, title, segments_sha256 and inclusive remove/keep index pairs",
+    )
+    parser.add_argument(
+        "--refine", action="store_true", help="Replay refinement on pre-change parallel results"
+    )
     args = parser.parse_args()
     cases = json.loads(args.cases.read_text())
     for case in cases:

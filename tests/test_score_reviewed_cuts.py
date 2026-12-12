@@ -28,5 +28,7 @@ class TestReviewedCuts:
         from scripts.score_reviewed_cuts import added_intervals
 
         assert added_intervals([(0, 90), (100, 110)], [(0, 10), (80, 90), (30, 50)]) == [
-            (10, 30), (50, 80), (100, 110)
+            (10, 30),
+            (50, 80),
+            (100, 110),
         ]

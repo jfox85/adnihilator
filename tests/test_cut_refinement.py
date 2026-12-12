@@ -19,17 +19,22 @@ class TestEditorialReturn:
 
     def test_stop_at_host_return(self) -> None:
         """A guest's own URL cannot extend a preceding commercial."""
-        for line in ("Hello, everyone, and welcome to The Show.",
-                     "Sam, before we get to our review of this book...",
-                     "All right, guys, we're running a little long.",
-                     "Many, many thanks to our guest today."):
+        for line in (
+            "Hello, everyone, and welcome to The Show.",
+            "Sam, before we get to our review of this book...",
+            "All right, guys, we're running a little long.",
+            "Many, many thanks to our guest today.",
+        ):
             original = cut(0, 80)
-            result = refine_cuts([original], [
-                segment(0, "Today's show is brought to you by Example."),
-                segment(35, "Get started at example.com"),
-                segment(40, line),
-                segment(50, "Read my stories at mysite.com"),
-            ])
+            result = refine_cuts(
+                [original],
+                [
+                    segment(0, "Today's show is brought to you by Example."),
+                    segment(35, "Get started at example.com"),
+                    segment(40, line),
+                    segment(50, "Read my stories at mysite.com"),
+                ],
+            )
             assert result[0].end == 40
             assert original.end == 80
 
@@ -37,17 +42,25 @@ class TestEditorialReturn:
         """Greeting alone and sponsor thanks are weak evidence."""
         spans = [cut(0, 70)]
         assert refine_cuts(spans, [segment(25, "Hello and welcome to my shop")]) == spans
-        assert refine_cuts(spans, [
-            segment(20, "Visit example.com"),
-            segment(25, "Many thanks to our sponsor Example."),
-        ]) == spans
+        assert (
+            refine_cuts(
+                spans,
+                [
+                    segment(20, "Visit example.com"),
+                    segment(25, "Many thanks to our sponsor Example."),
+                ],
+            )
+            == spans
+        )
 
 
 def spot(start: float) -> list[TranscriptSegment]:
     """Build a multi-line commercial with a specific offer."""
     return [
         segment(start, "You can now get the full product delivered directly to your home."),
-        segment(start + 5, "Pick your delivery date and choose your favorite colors from our catalog."),
+        segment(
+            start + 5, "Pick your delivery date and choose your favorite colors from our catalog."
+        ),
         segment(start + 10, "Save on your first order when you use promo code garden."),
         segment(start + 15, "Visit example.com for details."),
     ]
@@ -85,9 +98,16 @@ def read() -> list[TranscriptSegment]:
     """Build a continuous verified sponsor read with a closing offer."""
     return [
         segment(0, "This episode is brought to you by Garden Club.", 10),
-        *[segment(t, "Garden Club keeps plants blooming." if t % 40 == 0
-                  else "Our customers get a new plant at no extra cost.", 10)
-          for t in range(10, 150, 10)],
+        *[
+            segment(
+                t,
+                "Garden Club keeps plants blooming."
+                if t % 40 == 0
+                else "Our customers get a new plant at no extra cost.",
+                10,
+            )
+            for t in range(10, 150, 10)
+        ],
         segment(150, "Save $20 on your order at gardenclub.com/show.", 10),
     ]
 
@@ -104,9 +124,11 @@ class TestContinuousRead:
     def test_preserve_separate_reads(self) -> None:
         """Missing speech, different offers, and intervening discussion veto recovery."""
         spans = [cut(0, 25), cut(145, 160)]
-        for i, text in [(6, "Welcome back to the show."),
-                        (7, "This episode is sponsored by Another Brand."),
-                        (15, "Save $20 at another.com")]:
+        for i, text in [
+            (6, "Welcome back to the show."),
+            (7, "This episode is sponsored by Another Brand."),
+            (15, "Save $20 at another.com"),
+        ]:
             lines = read()
             lines[i].text = text
             assert refine_cuts(spans, lines) == spans
@@ -155,3 +177,19 @@ class TestVetoes:
         trimmed = refine_cuts(spans, lines)
         assert _snap_span_to_transcript(trimmed[0], lines, 120).end <= 40
         assert refine_cuts(spans, lines + [segment(50, "Sponsored by Beta.")]) == spans
+
+    def test_do_not_bridge_across_subthreshold_cut(self) -> None:
+        """Keep weak proposals inside gaps as exclusions."""
+        low = cut(40, 120).model_copy(update={"confidence": 0.2})
+        spans = [cut(0, 25), low, cut(145, 160)]
+        assert refine_cuts(spans, read()) == spans
+
+    def test_malformed_read_and_mixed_intro(self) -> None:
+        """An oversized segment or editorial lead-in cannot expand a cut."""
+        edges = [cut(0, 25), cut(145, 160)]
+        lines = read()
+        lines[4].end = 199
+        assert refine_cuts(edges, lines) == edges
+        lines = spot(200)
+        lines[0].text = "Anyway. " + lines[0].text
+        assert refine_cuts([cut(0, 20)], spot(0) + lines)[1].start == 205
