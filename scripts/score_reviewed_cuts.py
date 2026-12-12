@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 
 from adnihilator.cut_refinement import refine_cuts
-from adnihilator.models import DetectionResult
-from adnihilator.splice import _snap_span_to_transcript
+from adnihilator.models import AdSpan, DetectionResult
+from adnihilator.splice import plan_cuts
 
 Interval = tuple[float, float]
 
@@ -22,6 +22,24 @@ def covered_seconds(window: Interval, cuts: list[Interval]) -> float:
     return total
 
 
+def added_intervals(cuts: list[Interval], excluded: list[Interval]) -> list[Interval]:
+    """Subtract existing cuts and/or labeled intervals without double counting."""
+    result = []
+    cursor = 0.0
+    for start, end in sorted(cuts):
+        cursor = max(cursor, start)
+        for left, right in sorted(excluded):
+            if left >= end:
+                break
+            if cursor < left:
+                result.append((cursor, left))
+            cursor = max(cursor, right)
+        if cursor < end:
+            result.append((cursor, end))
+        cursor = max(cursor, end)
+    return result
+
+
 def score(path: Path, case: dict, *, refine: bool = False) -> None:
     """Replay the default splice threshold and snapping on the original timeline."""
     data = json.loads(path.read_text())
@@ -30,14 +48,28 @@ def score(path: Path, case: dict, *, refine: bool = False) -> None:
         raise ValueError(f"Transcript changed for {path}. Recheck labels before scoring.")
 
     result = DetectionResult.model_validate(data)
-    cuts = []
-    spans = refine_cuts(result.ad_spans, result.segments) if refine else result.ad_spans
-    for span in spans:
-        if span.confidence >= 0.35:
-            snapped = _snap_span_to_transcript(span, result.segments, result.duration)
-            cuts.append((snapped.start, snapped.end))
+    def intervals(spans: list[AdSpan]) -> list[Interval]:
+        return [(s.start, s.end) for s in plan_cuts(spans, result.duration, result.segments)]
 
     print(case["title"])
+    cuts = intervals(result.ad_spans)
+    if refine:
+        if result.model_info.get("detection_source") != "parallel" or result.model_info.get("cut_refinement"):
+            raise ValueError("Expected an unrefined parallel artifact")
+        vetoes = [AdSpan(start=a, end=b, confidence=0, reason="review veto")
+                  for a, b in case["vetoes"]]
+        spans = refine_cuts(result.ad_spans, result.segments, vetoes=vetoes)
+        baseline, cuts = cuts, intervals(spans)
+        ads = [(result.segments[a].start, result.segments[b].end) for a, b in case["remove"]]
+        for s in spans:
+            if s not in result.ad_spans:
+                print(f"  {s.sources[-1]} {s.start:.2f}-{s.end:.2f}")
+        print("  restored:", added_intervals(baseline, cuts))
+        print("  new cuts:", added_intervals(cuts, baseline))
+        unknown = added_intervals(cuts, baseline + ads)
+        if unknown:
+            raise ValueError(f"New cuts outside ad labels: {unknown}")
+
     for action in ("remove", "keep"):
         total = error = 0.0
         for first, last in case[action]:

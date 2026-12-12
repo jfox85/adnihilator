@@ -20,6 +20,25 @@ class SpliceError(Exception):
     pass
 
 
+def plan_cuts(
+    ad_spans: list[AdSpan],
+    duration: float,
+    segments: list[TranscriptSegment] | None,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+) -> list[AdSpan]:
+    """Return the actual splice boundaries for rendering or offline evaluation."""
+    # Filter ad spans by confidence and snap boundaries when transcript timing
+    # is available. Snapping only changes cut points; it does not add/remove
+    # detected ad regions.
+    spans_to_remove = [s for s in ad_spans if s.confidence >= min_confidence]
+    if segments:
+        spans_to_remove = [
+            _snap_span_to_transcript(s, segments, duration)
+            for s in spans_to_remove
+        ]
+    return spans_to_remove
+
+
 def splice_audio(
     input_path: str,
     output_path: str,
@@ -46,15 +65,7 @@ def splice_audio(
     Raises:
         SpliceError: If splicing fails.
     """
-    # Filter ad spans by confidence and snap boundaries when transcript timing
-    # is available. Snapping only changes cut points; it does not add/remove
-    # detected ad regions.
-    spans_to_remove = [s for s in ad_spans if s.confidence >= min_confidence]
-    if segments:
-        spans_to_remove = [
-            _snap_span_to_transcript(s, segments, duration)
-            for s in spans_to_remove
-        ]
+    spans_to_remove = plan_cuts(ad_spans, duration, segments, min_confidence)
 
     if not spans_to_remove:
         # No ads to remove, just copy the file
