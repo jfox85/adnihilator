@@ -79,3 +79,35 @@ class TestRepeatedCopy:
         lines = spot(0) + spot(200)
         lines[5] = segment(205, "My take on this week's news.")
         assert refine_cuts([cut(0, 20)], lines) == [cut(0, 20)]
+
+
+def read() -> list[TranscriptSegment]:
+    """Build a continuous verified sponsor read with a closing offer."""
+    return [
+        segment(0, "This episode is brought to you by Garden Club.", 10),
+        *[segment(t, "Garden Club keeps plants blooming." if t % 40 == 0
+                  else "They send you a new plant each month.", 10)
+          for t in range(10, 150, 10)],
+        segment(150, "Save $20 on your order at gardenclub.com/show.", 10),
+    ]
+
+
+class TestContinuousRead:
+    """Require matching commercial evidence throughout a long read."""
+
+    def test_recovers_middle_only_between_two_approved_edges(self) -> None:
+        """Don't extend past either approved fragment."""
+        spans = [cut(0, 25), cut(145, 160)]
+        assert [(s.start, s.end) for s in refine_cuts(spans, read())] == [(0, 160)]
+        assert refine_cuts(spans[:1], read()) == spans[:1]
+
+    def test_preserve_separate_reads(self) -> None:
+        """Missing speech, different offers, and intervening discussion veto recovery."""
+        spans = [cut(0, 25), cut(145, 160)]
+        for i, text in [(6, "Welcome back to the show."),
+                        (7, "This episode is sponsored by Another Brand."),
+                        (15, "Save $20 at another.com")]:
+            lines = read()
+            lines[i].text = text
+            assert refine_cuts(spans, lines) == spans
+        assert refine_cuts(spans, read()[:4] + read()[10:]) == spans
