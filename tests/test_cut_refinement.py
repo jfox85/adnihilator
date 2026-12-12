@@ -86,7 +86,7 @@ def read() -> list[TranscriptSegment]:
     return [
         segment(0, "This episode is brought to you by Garden Club.", 10),
         *[segment(t, "Garden Club keeps plants blooming." if t % 40 == 0
-                  else "They send you a new plant each month.", 10)
+                  else "Our customers get a new plant at no extra cost.", 10)
           for t in range(10, 150, 10)],
         segment(150, "Save $20 on your order at gardenclub.com/show.", 10),
     ]
@@ -111,3 +111,47 @@ class TestContinuousRead:
             lines[i].text = text
             assert refine_cuts(spans, lines) == spans
         assert refine_cuts(spans, read()[:4] + read()[10:]) == spans
+
+
+class TestVetoes:
+    """New evidence must never expand through rejected cuts."""
+
+    def test_skips_rejected_repeat_and_read_gap(self) -> None:
+        """A rejected candidate inside a proposed expansion wins."""
+        seed = [cut(0, 20)]
+        assert refine_cuts(seed, spot(0) + spot(200), vetoes=[cut(202, 211)]) == seed
+        edges = [cut(0, 25), cut(145, 160)]
+        assert refine_cuts(edges, read(), vetoes=[cut(50, 70)]) == edges
+
+    def test_no_copy_with_untranscribed_hole(self) -> None:
+        """Unrecognized audio could contain unrelated editorial material."""
+        lines = spot(200)
+        for line in lines[2:]:
+            line.start += 20
+            line.end += 20
+        assert refine_cuts([cut(0, 20)], spot(0) + lines) == [cut(0, 20)]
+
+    def test_sponsor_as_topic(self) -> None:
+        """Repeated sponsor name during an interview cannot bridge cuts."""
+        lines = read()
+        for line in lines[1:-1]:
+            if "customers" in line.text:
+                line.text = "We discuss how to run a business."
+        edges = [cut(0, 25), cut(145, 160)]
+        assert refine_cuts(edges, lines) == edges
+
+    def test_mixed_line(self) -> None:
+        """Don't delete a mixed host and ad segment."""
+        lines = spot(200)
+        lines[2].text += " Back to Jim."
+        assert refine_cuts([cut(0, 20)], spot(0) + lines) == [cut(0, 20)]
+
+    def test_snap_and_multi_ad(self) -> None:
+        """Don't pad across a host boundary or strand another sponsor."""
+        from adnihilator.splice import _snap_span_to_transcript
+
+        lines = [segment(35, "Visit example.com"), segment(40, "Hello and welcome to the show")]
+        spans = [cut(0, 80)]
+        trimmed = refine_cuts(spans, lines)
+        assert _snap_span_to_transcript(trimmed[0], lines, 120).end <= 40
+        assert refine_cuts(spans, lines + [segment(50, "Sponsored by Beta.")]) == spans
