@@ -13,15 +13,17 @@ _RETURN = re.compile(
     r"all right,? (?:guys|folks),? (?:we're|time to)\b|"
     r"many,? (?:many )?thanks (?:uh )?to (?!our sponsor)|"
     r"(?:and )?(?:now )?back to (?:our|the) (?:show|episode|interview)\b)",
-    re.I,
+    re.IGNORECASE,
 )
-_SPONSOR = re.compile(r"brought to you by|sponsored by|our (?:next )?sponsor", re.I)
+_SPONSOR = re.compile(r"brought to you by|sponsored by|our (?:next )?sponsor", re.IGNORECASE)
 _OFFER = re.compile(
     r"promo code|terms apply|monthly bill credits|\bsee .{1,40}\.com (?:slash|for)|"
     r"\b\d+% off\b|free trial|use code|discount code",
-    re.I,
+    re.IGNORECASE,
 )
-_BREAK = re.compile(r"\b(?:back to|welcome back|we're back|after this|take a break)\b", re.I)
+_BREAK = re.compile(
+    r"\b(?:back to|welcome back|we're back|after this|take a break)\b", re.IGNORECASE
+)
 _TAGS = {"repeated_copy", "continuous_read", "editorial_return"}
 
 
@@ -136,8 +138,10 @@ def _repeat_spans(
     return found
 
 
-_INTRO = re.compile(r"\b(?:brought to you by|sponsored by) ([\w -]{5,60})[.!]?$", re.I)
-_BENEFIT = re.compile(r"\b(?:no extra cost|customers|five.star reviews|sign up|free trial)\b", re.I)
+_INTRO = re.compile(r"\b(?:brought to you by|sponsored by) ([\w -]{5,60})[.!]?$", re.IGNORECASE)
+_BENEFIT = re.compile(
+    r"\b(?:no extra cost|customers|five.star reviews|sign up|free trial)\b", re.IGNORECASE
+)
 
 
 def _continuous_read(left: AdSpan, right: AdSpan, lines: list[TranscriptSegment]) -> bool:
@@ -180,7 +184,7 @@ def _continuous_read(left: AdSpan, right: AdSpan, lines: list[TranscriptSegment]
                 part.start >= right.start
                 and part.end <= right.end
                 and domain in re.findall(r"\b(\w+)\.com\b", text.lower())
-                and re.search(r"\b(?:save|discount|off|code)\b", text, re.I)
+                and re.search(r"\b(?:save|discount|off|code)\b", text, re.IGNORECASE)
             ):
                 return benefits >= 2 and len(mentions) >= 3 and mentions[-1] - mentions[0] >= 40
             if left.end <= part.start < right.start and _BENEFIT.search(text):
