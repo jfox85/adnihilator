@@ -2234,6 +2234,7 @@ range. If you cannot find any clear ad copy, return an empty list."""
                         all_usages.append(gemini_usage)
                         print(f"    Gemini cost: ${gemini_cost:.4f}")
 
+                    review_vetoes = []
                     if gemini_candidates or keyword_candidates:
                         if segments:
                             print("  Merging with LLM...")
@@ -2336,9 +2337,16 @@ range. If you cannot find any clear ad copy, return an empty list."""
                             if needs_review:
                                 print("  Running final LLM review...")
                                 self.api_client.update_progress(job.id, "reviewing")
+                                # Review can append merged spans to the input list.
+                                reviewed = list(ad_spans)
                                 ad_spans, review_usage = self._final_llm_review(
                                     ad_spans, segments, sponsor_info, duration, validation_info
                                 )
+                                review_vetoes = [
+                                    proposal for proposal in reviewed
+                                    if not any(cut.start <= proposal.start and cut.end >= proposal.end
+                                               for cut in ad_spans)
+                                ]
                                 if review_usage:
                                     review_cost = self._calculate_llm_cost(
                                         provider=review_usage.get("provider", "openai"),
@@ -2392,7 +2400,7 @@ range. If you cannot find any clear ad copy, return an empty list."""
                         raise RuntimeError("Both Gemini and Whisper detection failed")
 
                     if segments and detection_source == "parallel":
-                        ad_spans = refine_cuts(ad_spans, segments)
+                        ad_spans = refine_cuts(ad_spans, segments, vetoes=review_vetoes)
 
                     # Build combined llm_usage for reporting
                     if all_usages:
@@ -2566,6 +2574,9 @@ range. If you cannot find any clear ad copy, return an empty list."""
                 elif transcript_source == "whisper":
                     model_info["whisper_model"] = self.whisper_model
                     model_info["device"] = self.device
+                if detection_source == "parallel":
+                    model_info["cut_refinement"] = 1
+                    model_info["review_vetoes"] = [[s.start, s.end] for s in review_vetoes]
                 # Store raw Gemini candidates for debugging (before validation)
                 if raw_gemini_candidates:
                     model_info["gemini_candidates_raw"] = raw_gemini_candidates

@@ -11,6 +11,9 @@ from .models import AdSpan, TranscriptSegment
 from .redaction import redact_secrets
 
 
+DEFAULT_MIN_CONFIDENCE = 0.35
+
+
 class SpliceError(Exception):
     """Error during audio splicing."""
 
@@ -22,7 +25,7 @@ def splice_audio(
     output_path: str,
     ad_spans: list[AdSpan],
     duration: float,
-    min_confidence: float = 0.35,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
     segments: list[TranscriptSegment] | None = None,
 ) -> dict:
     """Remove ad segments from an audio file.
@@ -210,6 +213,12 @@ def _snap_span_to_transcript(
         max_snap_seconds=max_snap_seconds,
         padding_seconds=padding_seconds,
     )
+
+    # A protected return or a matched copy has a hard transcript edge.
+    if "editorial_return" in span.sources:
+        end = min(end, span.end)
+    if "repeated_copy" in span.sources:
+        start, end = span.start, span.end
 
     start = max(0.0, min(start, duration))
     end = max(0.0, min(end, duration))
