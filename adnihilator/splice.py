@@ -11,10 +11,32 @@ from .models import AdSpan, TranscriptSegment
 from .redaction import redact_secrets
 
 
+DEFAULT_MIN_CONFIDENCE = 0.35
+
+
 class SpliceError(Exception):
     """Error during audio splicing."""
 
     pass
+
+
+def plan_cuts(
+    ad_spans: list[AdSpan],
+    duration: float,
+    segments: list[TranscriptSegment] | None,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+) -> list[AdSpan]:
+    """Return the actual splice boundaries for rendering or offline evaluation."""
+    # Filter ad spans by confidence and snap boundaries when transcript timing
+    # is available. Snapping only changes cut points; it does not add/remove
+    # detected ad regions.
+    spans_to_remove = [s for s in ad_spans if s.confidence >= min_confidence]
+    if segments:
+        spans_to_remove = [
+            _snap_span_to_transcript(s, segments, duration)
+            for s in spans_to_remove
+        ]
+    return spans_to_remove
 
 
 def splice_audio(
@@ -22,7 +44,7 @@ def splice_audio(
     output_path: str,
     ad_spans: list[AdSpan],
     duration: float,
-    min_confidence: float = 0.35,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
     segments: list[TranscriptSegment] | None = None,
 ) -> dict:
     """Remove ad segments from an audio file.
@@ -43,15 +65,7 @@ def splice_audio(
     Raises:
         SpliceError: If splicing fails.
     """
-    # Filter ad spans by confidence and snap boundaries when transcript timing
-    # is available. Snapping only changes cut points; it does not add/remove
-    # detected ad regions.
-    spans_to_remove = [s for s in ad_spans if s.confidence >= min_confidence]
-    if segments:
-        spans_to_remove = [
-            _snap_span_to_transcript(s, segments, duration)
-            for s in spans_to_remove
-        ]
+    spans_to_remove = plan_cuts(ad_spans, duration, segments, min_confidence)
 
     if not spans_to_remove:
         # No ads to remove, just copy the file
@@ -210,6 +224,12 @@ def _snap_span_to_transcript(
         max_snap_seconds=max_snap_seconds,
         padding_seconds=padding_seconds,
     )
+
+    # A protected return or a matched copy has a hard transcript edge.
+    if "editorial_return" in span.sources:
+        end = min(end, span.end)
+    if "repeated_copy" in span.sources:
+        start, end = span.start, span.end
 
     start = max(0.0, min(start, duration))
     end = max(0.0, min(end, duration))
