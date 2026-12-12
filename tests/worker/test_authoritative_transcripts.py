@@ -366,6 +366,7 @@ class TestRefinement:
         with (
             pipeline(worker, "whisper", transcript()),
             patch.object(worker, "_llm_merge_candidates", return_value=([accepted, rejected], None)),
+            patch.object(worker, "_find_explicit_transcript_ad_spans", return_value=[]),
             patch.object(worker, "_final_llm_review", return_value=([accepted], None)),
             patch("worker.daemon.refine_cuts", return_value=[accepted]) as refine,
         ):

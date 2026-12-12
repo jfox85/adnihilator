@@ -22,3 +22,11 @@ class TestReviewedCuts:
         path.write_text('{"segments": []}')
         with pytest.raises(ValueError, match="Transcript changed"):
             score(path, {"segments_sha256": "different"})
+
+    def test_new_unlabeled_cuts(self) -> None:
+        """Count only new audio that falls outside the approved ad labels."""
+        from scripts.score_reviewed_cuts import added_intervals
+
+        assert added_intervals([(0, 90), (100, 110)], [(0, 10), (80, 90), (30, 50)]) == [
+            (10, 30), (50, 80), (100, 110)
+        ]
