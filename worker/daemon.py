@@ -20,6 +20,7 @@ from adnihilator.ad_timestamps import extract_ad_timestamps
 from adnihilator.chapters import remap_description_timestamps
 from adnihilator.audio import get_duration
 from adnihilator.config import load_config
+from adnihilator.cut_refinement import refine_cuts
 from adnihilator.external_transcript import fetch_external_transcript
 from adnihilator.models import AdSpan, DetectionResult, FinalAdReview, TranscriptAdDetection, TranscriptSegment
 from adnihilator.provider_errors import redact_secrets
@@ -2389,6 +2390,9 @@ range. If you cannot find any clear ad copy, return an empty list."""
                     else:
                         # Both actually failed to run
                         raise RuntimeError("Both Gemini and Whisper detection failed")
+
+                    if segments and detection_source == "parallel":
+                        ad_spans = refine_cuts(ad_spans, segments)
 
                     # Build combined llm_usage for reporting
                     if all_usages:
