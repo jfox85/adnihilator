@@ -32,6 +32,7 @@ from adnihilator.two_pass import two_pass_detect
 from adnihilator.transcript_document import TranscriptDocument
 
 from .client import WorkerClient, EpisodeJob
+from .download import download_audio
 from .r2 import R2Client
 from .transcripts import stage, flush
 from .recovery import download_audio as download_recovery_audio, fetch_external as fetch_recovery_external, renew_lease
@@ -2690,50 +2691,8 @@ range. If you cannot find any clear ad copy, return an empty list."""
         return None
 
     def _download_audio(self, url: str, dest: Path) -> None:
-        """Download audio file from URL.
-
-        Uses curl subprocess with fallback DNS resolution via Google DNS
-        for domains that may fail with local DNS resolvers.
-        """
-        # Build curl command with User-Agent (required by some podcast CDNs for proper SSL SNI)
-        curl_cmd = [
-            "curl", "-L", "-o", str(dest), "-f", "--silent", "--show-error",
-            "-A", "AdNihilator/1.0 (Podcast Downloader)"
-        ]
-
-        # Try download, retry with resolved IPs if DNS fails
-        result = subprocess.run(
-            curl_cmd + [url],
-            capture_output=True,
-            text=True,
-        )
-
-        if result.returncode == 0:
-            return
-
-        # Check if it's a DNS error
-        if "Could not resolve host" in result.stderr:
-            # Extract the hostname that failed from the error
-            match = re.search(r"Could not resolve host: (\S+)", result.stderr)
-            if match:
-                failed_host = match.group(1)
-                ip = self._resolve_with_google_dns(failed_host)
-                if ip:
-                    # Retry with --resolve to bypass local DNS
-                    curl_cmd_with_resolve = curl_cmd + [
-                        "--resolve", f"{failed_host}:443:{ip}",
-                        "--resolve", f"{failed_host}:80:{ip}",
-                        url,
-                    ]
-                    result = subprocess.run(
-                        curl_cmd_with_resolve,
-                        capture_output=True,
-                        text=True,
-                    )
-                    if result.returncode == 0:
-                        return
-
-        raise RuntimeError(f"curl download failed: {result.stderr}")
+        """Download with safe resume, stall recovery and fallback DNS."""
+        download_audio(url, dest, self._resolve_with_google_dns)
 
     def _persist_transcript(self, job: EpisodeJob, segments: list | None, source: str | None,
                             duration: float, ad_spans: list, publish: bool = True) -> None:

@@ -246,6 +246,14 @@ export R2_ENDPOINT="https://....r2.cloudflarestorage.com"
 python -m adnihilator.cli worker --daemon --interval 60
 ```
 
+Audio downloads reconnect up to three times after an interruption. A connection
+that stays below 64 KiB/s for 45 seconds is retried; connections also have a
+20-second connect timeout and a 15-minute limit per attempt. Retries keep the
+resolved media URL and resume partial audio only when the server supplies a
+strong file validator and a matching byte range. Changed files or servers that
+cannot safely resume are downloaded again from the start. Partial downloads are
+retained within a job, not across worker restarts or separate queue attempts.
+
 ### 3. Add Podcasts
 
 Visit `https://your-server.com` and:
