@@ -1,5 +1,6 @@
 """Transcription module using faster-whisper."""
 
+import gc
 from pathlib import Path
 
 from .models import TranscriptSegment, WordTimestamp
@@ -268,6 +269,26 @@ def transcribe_audio_parakeet(
         raise
     except Exception as e:
         raise TranscriptionError(f"Parakeet transcription failed: {e}")
+    finally:
+        # MLX keeps freed Metal buffers in its cache, and the long-running
+        # worker never returns that memory to the OS. Clearing after each
+        # transcription stops it piling up (about 3 GB per long episode).
+        model = result = None
+        _release_mlx_memory()
+
+
+def _release_mlx_memory() -> None:
+    """Return MLX's cached GPU buffers to the system."""
+    try:
+        import mlx.core as mx
+    except ImportError:
+        return
+    gc.collect()
+    clear_cache = getattr(mx, "clear_cache", None) or getattr(
+        getattr(mx, "metal", None), "clear_cache", None
+    )
+    if clear_cache is not None:
+        clear_cache()
 
 
 def transcribe_audio_regions(
