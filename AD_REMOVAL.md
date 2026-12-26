@@ -388,11 +388,21 @@ the same model response and applies existing cut refinement. As in normal
 refinement, reviewer vetoes constrain extensions and joins. They do not
 automatically reject an overlapping model proposal.
 
-Protection version 1 applies English cues for mixed opening lines, returns to
+Protection version 2 applies English cues for mixed opening lines, returns to
 the show and repeated sponsor URLs. In membership and listener appeals it
 keeps only clusters of complete lines near an explicit price, trial, coupon
 or ad-free offer. Cuts start at the first offer and stop before surveys.
-Cuts under five seconds are dropped. These comparisons never enter the audio
+Cuts under five seconds are dropped.
+
+When a later appeal shares a proposal with a commercial, the reviewer looks for
+a sponsor introduction and a closing offer or destination. A repeated sales link
+can also identify a host pitch. It scores the confirmed read separately from
+the appeal, leaving any intervening discussion alone. After a repeated URL it
+follows short, contiguous lines of offer details, legal copy, sponsor thanks
+and restatements of the same destination. It stops at the first uncertain line,
+survey or return to the show. One brief reminder can bridge to confirmed copy.
+
+These comparisons never enter the audio
 pipeline. Older cached decisions are reprocessed in memory from their model
 ordinals when `protection_version` is missing or outdated. This leaves the
 original files and model usage intact and needs no additional inference.
