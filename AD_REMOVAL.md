@@ -375,12 +375,27 @@ A one-shot worker may exit before the review completes. Use the CLI for replay.
 ### Comparing decisions and cost
 
 Look in `data/shadow/<podcast-id>/` next to the default artifacts directory.
-The private JSON files contain the two proposed timelines, model ordinals,
+The private JSON files contain three timelines, model ordinals,
 latency, usage if reported and the worker's baseline model cost if available.
 There is no transcript or free-form response in the comparison. The filename
 includes a hash of the artifact, prompt and model route. Keep the route
 setting identical when reading the cache. Invalid completions retain their
 usage but are excluded from accuracy scores.
+
+Each valid review includes the published plan (`baseline`), the independent
+model plan (`shadow`) and an experimental `conservative` plan. The last uses
+the same model response and applies existing cut refinement. As in normal
+refinement, reviewer vetoes constrain extensions and joins. They do not
+automatically reject an overlapping model proposal.
+
+Protection version 1 applies English cues for mixed opening lines, returns to
+the show and repeated sponsor URLs. In membership and listener appeals it
+keeps only clusters of complete lines near an explicit price, trial, coupon
+or ad-free offer. Cuts start at the first offer and stop before surveys.
+Cuts under five seconds are dropped. These comparisons never enter the audio
+pipeline. Older cached decisions are reprocessed in memory from their model
+ordinals when `protection_version` is missing or outdated. This leaves the
+original files and model usage intact and needs no additional inference.
 
 Use the same private labels as the cut scorer. Each case needs an artifact
 path, segment checksum, and inclusive zero-based `remove` and `keep` ranges.
@@ -393,9 +408,11 @@ python -m scripts.compare_shadow data/artifacts --cases "$LABELS"
 python -m scripts.compare_shadow data/artifacts --cases "$LABELS" --run
 ```
 
-The final JSON line summarizes time-weighted precision and recall, lost show
+The final JSON line summarizes each plan’s time-weighted precision and recall, lost show
 seconds, unclassified seconds, usage and failures. Inspect the per-episode
-`shadow_only` and `baseline_only` intervals before adding labels. Conflicting
+differences against the baseline for both the raw plan (`shadow_only` and
+`baseline_only`) and protected plan (`conservative_only` and
+`baseline_only_vs_conservative`). Conflicting
 timestamps count toward neither class. Missing costs are excluded, and sample
 counts indicate coverage. Results include cached usage from the original runs.
 

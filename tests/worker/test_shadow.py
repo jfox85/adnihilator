@@ -113,6 +113,7 @@ class TestShadow:
         with patch("httpx.post", return_value=reply(text, finish)):
             saved = shadow.compare(artifact, tmp_path / "output")
         assert saved["status"] == "invalid" and "shadow" not in saved
+        assert "conservative" not in saved
         assert saved["input_tokens"] == 1000 and "private data" not in str(saved)
 
     def test_missing_key_never_falls_back(
@@ -200,6 +201,7 @@ class TestShadow:
             main()
             post.assert_called_once()
         summary = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert summary["conservative"] == summary["shadow"]
         assert summary["shadow"]["recall"] == 0
         assert summary["shadow"]["precision"] is None
         assert summary["usage"]["list_usd"] == 0.003
@@ -212,3 +214,60 @@ class TestShadow:
             "lost_show_s": 3,
             "unclassified_s": 3,
         }
+
+
+class TestConservative:
+    """Exercise the shadow-only policy through real transcript mapping and cache reads."""
+
+    @pytest.mark.parametrize(
+        "texts,expected",
+        [
+            (["Club news", "Listener survey", "For $10 a month"], []),
+            (["Thanks to our members", "Our stories", "Goodbye"], []),
+            (["Join our club", "Only $5", "More benefits"], [[10, 29]]),
+            (["Our membership costs $5", "Listener survey", "Only $5"], [[0, 9]]),
+            (["An old story. Okay, so try this", "Ad read", "Back to our show"], [[9, 20]]),
+            (["Visit example.com", "Example.com today", "My thoughts"], [[0, 19]]),
+        ],
+    )
+    def test_boundaries(
+        self, artifact: Path, texts: list[str], expected: list[list[float]]
+    ) -> None:
+        """A single decision produces both timelines without editing the source."""
+        data = json.loads(artifact.read_bytes())
+        for row, text in zip(data["segments"], texts, strict=True):
+            row["text"] = text
+        artifact.write_text(json.dumps(data))
+        with patch("httpx.post", return_value=reply('{"ads":[{"first":0,"last":2}]}')) as post:
+            record = shadow.compare(artifact, artifact.parent / "out")
+        post.assert_called_once()
+        assert record["shadow"] == [[0, 29.15]]
+        assert record["conservative"] == expected
+        assert record["protection_version"] == 1
+        assert json.loads(artifact.read_text()) == data
+
+    def test_replay_legacy_decision(self, artifact: Path, tmp_path: Path) -> None:
+        """Derive missing protection results offline, preserving cached costs and raw decisions."""
+        output = tmp_path / "out"
+        with patch("httpx.post", return_value=reply('{"ads":[{"first":1,"last":1}]}')) as post:
+            current = shadow.compare(artifact, output)
+            assert current["conservative"] == [[9.85, 19.15]]
+            (path,) = output.glob("*.json")
+            legacy = dict(current)
+            del legacy["protection_version"], legacy["conservative"]
+            path.write_text(json.dumps(legacy))
+            assert shadow.compare(artifact, output, cached_only=True) == current
+            assert json.loads(path.read_bytes()) == legacy
+            post.assert_called_once()
+
+    def test_short_or_separated_offers(self, artifact: Path) -> None:
+        """Never join offers across pauses or keep a sub-five-second offer."""
+        data = json.loads(artifact.read_bytes())
+        for line, text in zip(data["segments"], ["Club $5", "Extra $6", "Only $7"], strict=True):
+            line["text"] = text
+        data["segments"][0]["end"] = 6
+        data["segments"][1]["end"] = 14
+        artifact.write_text(json.dumps(data))
+        with patch("httpx.post", return_value=reply('{"ads":[{"first":0,"last":2}]}')):
+            record = shadow.compare(artifact, artifact.parent / "out")
+        assert record["conservative"] == [[0, 6], [20, 29]]
