@@ -388,19 +388,30 @@ the same model response and applies existing cut refinement. As in normal
 refinement, reviewer vetoes constrain extensions and joins. They do not
 automatically reject an overlapping model proposal.
 
-Protection version 3 applies English cues for mixed opening lines, returns to
+Protection version 4 applies English cues for mixed opening lines, returns to
 the show and repeated sponsor URLs. In membership and listener appeals it
 keeps only clusters of complete lines near an explicit price, trial, coupon
 or ad-free offer. Cuts start at the first offer and stop before surveys.
 Cuts under five seconds are dropped.
 
-A generic membership can belong to a third-party subscription. To cut the
-full read, the reviewer requires an explicit sponsor credit and a matching
-brand domain with a price, discount, trial or coupon on the same or preceding
-line. It checks only the current read, stopping at another credit, a long gap,
-a return, a survey or signs of a podcast membership such as "our membership"
-or an ad-free feed. An earlier sponsor needs its own closing evidence. A later
-listener appeal still gets the narrower offer treatment.
+The reviewer can remove a full third-party membership read inside a model
+proposal when the transcript provides supporting evidence.
+
+- A credited sponsor's domain accompanies a price, trial, coupon or discount.
+  A free membership also qualifies with a direct call to action at that
+  destination. A credit at the very end of the immediately preceding line
+  can identify the sponsor. That line stays outside the membership cut.
+- A host offers a discount through a referral link and repeats the same
+  host and product path after short offer details. The product must match
+  the sponsor credit or be named near the opening of the read.
+- An opening invitation to try a named app matches a download and enrollment
+  request at the brand's domain. A spelled-out closing link can differ by
+  one omitted vowel if the campaign path also matches.
+
+Evidence stops at a new sponsor, a long gap, a return, a survey or signs of a
+podcast membership such as "our membership" or an ad-free feed. Earlier
+sponsors need their own closing evidence. Later listener appeals still get
+the narrower offer treatment.
 
 When a later appeal shares a proposal with a commercial, the reviewer looks for
 a sponsor introduction and a closing offer or destination. A repeated sales link
@@ -455,7 +466,7 @@ validation errors, or an unsafe timeline. No cut can exceed 600 seconds and
 the total cannot exceed a third of the recording. A valid empty plan keeps
 the whole recording. Successful review replaces the baseline plan, including
 where the two disagree. The same refinement and veto semantics apply as in
-shadow protection version 3. Already protected intervals bypass further snapping.
+shadow protection version 4. Already protected intervals bypass further snapping.
 
 The worker reports `sonnet` as the completion source on success. The local
 detection artifact contains the chosen spans, original detector name and a
