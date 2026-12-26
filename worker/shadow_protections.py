@@ -7,7 +7,7 @@ from adnihilator.cut_refinement import refine_cuts
 from adnihilator.models import AdSpan, DetectionResult, TranscriptSegment
 from adnihilator.splice import plan_cuts
 
-VERSION = 4
+VERSION = 5
 Plan = list[tuple[float, float]]
 HOUSE = re.compile(
     r"\b(?:club|our members|patreon|ad.free versions?|listener survey|support us|"
@@ -61,8 +61,16 @@ REFERRAL = re.compile(
     r"([a-z0-9-]+(?: [a-z0-9-]+){0,3}?) to (?:get|save|take)\b",
     re.IGNORECASE,
 )
+# With a named sponsor, the offer may precede the URL or follow its path.
+CREDITED_LINK = re.compile(
+    rf"\b(?:go to|visit|head to|at) ((?:[a-z0-9-]+ ){{0,3}}{DOMAIN}){SLASH}"
+    r"([a-z0-9-]+(?: [a-z0-9-]+){0,3}?)(?= for | to |[.!]?$)",
+    re.IGNORECASE,
+)
+DISCOUNT = r"(?:\$\d+|\d+(?:%| percent)) off"
 REFERRAL_COPY = re.compile(
     r"^(?:(?:so )?sign up\b|(?:it['’]s )?only through (?:my|our) link\b|"
+    r"(?:but )?hurry,? (?:the )?(?:sale|offer) ends\b|"
     r"you can['’]t get this deal\b|that covers your membership fee\b)",
     re.IGNORECASE,
 )
@@ -73,13 +81,15 @@ OFFER_COPY = re.compile(
     r"(?:(?:get|save|take) )?(?:up to )?\d+(?:%| percent) off|"
     r"(?:save|get|take) \$\d+ off|"
     r"(?:offer|promotion|discount|sale|deal) (?:expires|ends|valid|available)|"
+    r"make sure to use our (?:url|link)|"
     r"(?:we )?thank(?:s| you)?\b.{0,60}\bfor (?:their support|supporting|sponsoring))\b",
     re.IGNORECASE,
 )
 LEGAL_COPY = re.compile(
-    r"^(?:(?:terms|conditions|restrictions|exclusions)(?: and conditions)? (?:apply|may apply)|"
+    r"^(?:(?:terms|conditions|restrictions|exclusions)(?: and (?:conditions|limitations))? (?:apply|may apply)|"
     r"(?:these|those) statements? (?:have|has) not been evaluated|"
-    r"this product is not intended to|see (?:site|website|store) for (?:details|terms)|"
+    r"this product is not intended to|see (?:site|website|store|offer page) for (?:details|terms)|"
+    r".{0,30}cards are issued by|"
     r"visit (?:the )?website for (?:full )?terms|"
     r"(?:void where prohibited|results may vary|while supplies last|new customers only|"
     r"not valid with|limited time offer|subject to (?:terms|availability|approval)))\b",
@@ -127,7 +137,20 @@ def _after_url(rows: list[TranscriptSegment], index: int, domains: set[str]) -> 
             or SURVEY.search(text)
         ):
             break
-        if OFFER_COPY.match(text) or LEGAL_COPY.match(text) or _repeat_link(text, domains):
+        repeated_path = (
+            len(text.split()) <= 10
+            and domains & _domains(text)
+            and re.fullmatch(
+                rf"(?:[a-z0-9-]+ ){{0,3}}{DOMAIN}{SLASH}[a-z0-9 -]+[.!]?", text, re.IGNORECASE
+            )
+            and rows[i - 1].text.strip().lower().endswith(text.lower())
+        )
+        if (
+            OFFER_COPY.match(text)
+            or LEGAL_COPY.match(text)
+            or _repeat_link(text, domains)
+            or repeated_path
+        ):
             end = line.end
             pending = False
         elif not pending and line.end - line.start <= 3 and REMINDER.fullmatch(text):
@@ -145,7 +168,9 @@ def _referral_end(
     for i in range(appeal, len(rows)):
         text = rows[i].text
         link = REFERRAL.search(text)
-        if not link or not re.search(r"(?:\$\d+|\d+(?:%| percent)) off\b", text, re.IGNORECASE):
+        if not link and brand:
+            link = CREDITED_LINK.search(text)
+        if not link or not re.search(rf"{DISCOUNT}\b", text, re.IGNORECASE):
             continue
         domain, product = link.groups()
         if product.lower() in {"join", "membership", "subscribe", "support", "members"}:
@@ -161,28 +186,34 @@ def _referral_end(
             continue
         # Check both the host and the product slug. Other links on the same
         # podcast domain often lead to the show's own subscription page.
-        tail = re.compile(re.escape(domain) + SLASH + re.escape(product) + r"[.!]?", re.IGNORECASE)
+        tail = re.compile(
+            rf"(?:that['’]s (?:{DISCOUNT} at )?)?{re.escape(domain)}{SLASH}{re.escape(product)}[.!]?",
+            re.IGNORECASE,
+        )
+        end = None
         for row in rows[i + 1 :]:
             if row.end - rows[i].end > 15 or len(row.text.split()) > 15:
                 break
             if tail.fullmatch(row.text.strip()):
-                return row.end
-            if not REFERRAL_COPY.match(row.text.strip()):
+                end = row.end
+            elif not REFERRAL_COPY.match(row.text.strip()):
                 break
+        if end is not None:
+            return end
     return None
 
 
-def _spelled_app_link(text: str, domain: str, closing: str) -> bool:
+def _spelled_link(text: str, domain: str, closing: str) -> bool:
     """Accept a spelled-out URL with the same campaign and a dropped ASR vowel."""
     match = re.fullmatch(
-        r"that['’]s ((?:[a-z]-){3,}[a-z])([.][a-z]+)" + SLASH + r"([a-z0-9 ]+)[.!]?",
-        closing.strip(),
+        r"that['’]s ((?:[a-z][ -]){3,}[a-z])([.][a-z]+)" + SLASH + r"([a-z0-9 ]+)[.!]?",
+        closing.strip().lower().replace(" dot ", "."),
         re.IGNORECASE,
     )
     if not match:
         return False
     letters, suffix, path = match.groups()
-    spelled = letters.lower().replace("-", "") + suffix.lower()
+    spelled = re.sub(r"[ -]", "", letters.lower()) + suffix.lower()
     original = domain.replace("-", "")
     if spelled != original and not any(
         original[:i] + original[i + 1 :] == spelled
@@ -218,7 +249,7 @@ def _app_end(rows: list[TranscriptSegment], appeal: int) -> float | None:
                 i + 1 < len(rows)
                 and rows[i + 1].start - rows[i].end <= 1
                 and rows[i + 1].end - rows[i + 1].start <= 12
-                and _spelled_app_link(text, domain, rows[i + 1].text)
+                and _spelled_link(text, domain, rows[i + 1].text)
             ):
                 return rows[i + 1].end
             return _after_url(rows, i, {domain})
@@ -284,7 +315,31 @@ def _subscription_read(
 
 def _credited_end(rows: list[TranscriptSegment], appeal: int, brand: str) -> float | None:
     """Require an offer at a credited sponsor's own destination."""
+    # A spoken code can be split from its discount and lose the percent sign.
+    # Require the credited product in both the code setup and spoken domain.
     for i in range(appeal, len(rows)):
+        setup = rows[i - 1].text.lower() if i else ""
+        offer = re.search(
+            r"\b\d+(?:%| percent)? off (?:your |a |an )?(?:annual )?membership at "
+            r"([a-z0-9-]+(?: [a-z0-9-]+){0,3}?) (?:dot )?(?:com|net|org|io)\b",
+            rows[i].text,
+            re.IGNORECASE,
+        )
+        if offer and re.search(r"\buse (?:the |our )?(?:promo )?code\b", setup):
+            product = offer[1].lower()
+            compact = product.replace(" ", "").replace("-", "")
+            if (
+                len(compact) >= 3
+                and re.search(rf"\b{re.escape(product)}\b", setup)
+                and (
+                    brand == compact
+                    or (
+                        re.search(rf"\bby {re.escape(product)}\b", rows[0].text, re.IGNORECASE)
+                        and re.search(rf"\b{re.escape(product)} app\b", rows[0].text, re.IGNORECASE)
+                    )
+                )
+            ):
+                return rows[i].end
         domains = {d for d in _domains(rows[i].text) if d.split(".")[0].replace("-", "") == brand}
         if not domains:
             continue
@@ -422,6 +477,209 @@ def _offers(block: list[TranscriptSegment], end: float) -> Plan:
     return cuts
 
 
+def _discussion_offer(rows: list[TranscriptSegment]) -> tuple[float, float] | None:
+    """In a conversation with a single late sales link, cut only the offer."""
+    if not rows or any(SPONSOR.match(row.text.strip()) for row in rows):
+        return None
+    links = [i for i, row in enumerate(rows) if URL.search(row.text)]
+    if len(links) != 1:
+        return None
+    i = links[0]
+    link = rows[i]
+    if (
+        link.start - rows[0].start < 30
+        or not CTA.search(link.text)
+        or sum("?" in row.text for row in rows[:i]) < 2
+        or not any(
+            re.match(r"^(?:yeah|yes|right|exactly|wait)\b", row.text.strip(), re.IGNORECASE)
+            for row in rows[:i]
+        )
+    ):
+        return None
+    end = link.end
+    for row in rows[i + 1 :]:
+        if (
+            row.start - end > 1
+            or row.end - link.end > 18
+            or RETURN.search(row.text)
+            or SURVEY.search(row.text)
+            or not re.search(
+                r"\b(?:code|wait ?list|discount|front of the line|appointments?|they gave us)\b",
+                row.text,
+                re.IGNORECASE,
+            )
+        ):
+            break
+        end = row.end
+    return (link.start, end) if end > link.end else None
+
+
+def _reward_end(rows: list[TranscriptSegment], appeal: int) -> float | None:
+    """Recognize commercial rewards language only with sales and legal copy."""
+    if not re.search(
+        r"\b(?:membership rewards|rewards program.{0,90}membership in)\b",
+        rows[appeal].text,
+        re.IGNORECASE,
+    ):
+        return None
+    if (
+        rows[-1].end - rows[0].start > 120
+        or (appeal > 2 and not SPONSOR.match(rows[0].text.strip()))
+        or any(b.start - a.end > 3 for a, b in pairwise(rows))
+        or any(
+            HOUSE.search(row.text)
+            or RETURN.search(row.text)
+            or SURVEY.search(row.text)
+            or (i != appeal and APPEAL.search(row.text))
+            for i, row in enumerate(rows)
+        )
+    ):
+        return None
+    linked = False
+    for i in range(appeal, min(len(rows), appeal + 8)):
+        text = rows[i].text.strip()
+        if re.search(r"\b(?:learn more|find your|visit)\b", text, re.IGNORECASE) and re.search(
+            rf"\b{DOMAIN}(?:\b|slash\b)", text, re.IGNORECASE
+        ):
+            linked = True
+        if linked and re.match(
+            r"^(?:terms\b.*\bapply|warning,? this product contains)\b", text, re.IGNORECASE
+        ):
+            # A second spot can follow the disclaimer in the same proposal.
+            # Retain uncertain trailing discussion unless there's another close.
+            for j in range(i + 1, min(len(rows), i + 11)):
+                line = rows[j].text
+                domains = _domains(line)
+                if not domains or not (CTA.search(line) or PRICE.search(line)):
+                    continue
+                intro = " ".join(row.text for row in rows[i + 1 : min(i + 4, j)])
+                if any(
+                    re.search(rf"\b{re.escape(d.split('.')[0])}\b", intro, re.IGNORECASE)
+                    for d in domains
+                ):
+                    return _after_url(rows, j, domains)
+                break
+            return rows[i].end
+    return None
+
+
+def _following_sponsor_end(rows: list[TranscriptSegment]) -> float | None:
+    """Require a fresh credit and its own sales destination after a membership."""
+    credit = SPONSOR.match(rows[0].text.strip())
+    if not credit:
+        return None
+    name = rows[0].text.strip()[credit.end() :].strip().lower()
+    brand = re.sub(r"[ -]", "", re.split(r"[.,!?:]", name)[0])
+    for i, row in enumerate(rows):
+        if (
+            row.end - rows[0].start > 180
+            or RETURN.search(row.text)
+            or SURVEY.search(row.text)
+            or APPEAL.search(row.text)
+            or (i and row.start - rows[i - 1].end > 3)
+        ):
+            return None
+        domains = _domains(row.text)
+        if not domains or not (
+            CTA.search(row.text) or re.search(r"\bapply today\b", row.text, re.IGNORECASE)
+        ):
+            continue
+        # Require the new credit to agree with the domain, or a discount
+        # with a repeated destination when ASR renders the brand differently.
+        matched = any(d.split(".")[0].replace("-", "") in (brand, "join" + brand) for d in domains)
+        contiguous = (
+            i + 1 < len(rows)
+            and rows[i + 1].start - row.end <= 1
+            and rows[i + 1].end - row.end <= 12
+        )
+        repeated = contiguous and _repeat_link(rows[i + 1].text.strip(), domains)
+        if not matched and not (repeated and PRICE.search(row.text)):
+            continue
+        if contiguous:
+            # Speech recognition sometimes inserts a space after "join".
+            text = re.sub(r"\bjoin ", "join", row.text.lower())
+            if any(_spelled_link(text, d, rows[i + 1].text) for d in _domains(text)):
+                i += 1
+        return _after_url(rows, i, domains)
+    return None
+
+
+def _appeal_cuts(
+    block: list[TranscriptSegment],
+    appeal: int,
+    lines: list[TranscriptSegment],
+    lower: float,
+    upper: float,
+) -> Plan:
+    """Apply the membership rules within a single sponsor's boundaries."""
+    cuts: Plan = []
+    read = _subscription_read(block, appeal, lines)
+    if read is not None and read[1] <= upper:
+        start, end = read
+        split = _sponsor_end(block, start)
+        if split is not None and lower < split <= block[start].start:
+            cuts.append((lower, split))
+        else:
+            cuts.extend(_offers(block[:start], block[start].start))
+        cuts.append((block[start].start, end))
+        for i, line in enumerate(block):
+            if line.start < end:
+                continue
+            if RETURN.search(line.text) or SURVEY.search(line.text):
+                break
+            if APPEAL.search(line.text) or SPONSOR.match(line.text.strip()):
+                cuts.extend(_offers(block[i:], upper))
+                break
+        return cuts
+    split = _sponsor_end(block, appeal)
+    if split is not None and lower < split <= upper:
+        cuts.append((lower, split))
+        block = block[appeal:]
+    cuts.extend(_offers(block, upper))
+    return cuts
+
+
+def _membership_break(
+    block: list[TranscriptSegment],
+    appeal: int,
+    lines: list[TranscriptSegment],
+    span: AdSpan,
+) -> Plan:
+    """Keep a membership cue from narrowing other advertisers in the same proposal."""
+    boundaries = [0]
+    for i in range(appeal, len(block)):
+        text = block[i].text.strip()
+        if HOUSE.search(text) or RETURN.search(text) or SURVEY.search(text):
+            break
+        if i > appeal and SPONSOR.match(text):
+            boundaries.append(i)
+    cuts: Plan = []
+    for a, b in pairwise([*boundaries, len(block)]):
+        rows = block[a:b]
+        lower = max(span.start, rows[0].start) if a else span.start
+        upper = min(span.end, block[b].start) if b < len(block) else span.end
+        cue = next((i for i, row in enumerate(rows) if APPEAL.search(row.text)), None)
+        if cue is not None:
+            part = _appeal_cuts(rows, cue, lines, lower, upper)
+        else:
+            end = _following_sponsor_end(rows)
+            part = [(lower, end)] if end is not None else _offers(rows, upper)
+        # Only bridge sub-second silence between consecutive confirmed reads.
+        if (
+            a
+            and cuts
+            and part
+            and part[0][0] == lower
+            and cuts[-1][1] == block[a - 1].end
+            and 0 < lower - cuts[-1][1] <= 0.5
+        ):
+            cuts[-1] = (cuts[-1][0], lower)
+        cuts.extend(
+            (max(lower, x), min(upper, y)) for x, y in part if max(lower, x) < min(upper, y)
+        )
+    return cuts
+
+
 def conservative_cuts(result: DetectionResult, proposals: list[AdSpan]) -> list[list[float]]:
     """Refine independent proposals on the original timeline without changing production spans."""
     lines = result.segments
@@ -432,35 +690,32 @@ def conservative_cuts(result: DetectionResult, proposals: list[AdSpan]) -> list[
     normal = []
     cuts: Plan = []
     for span in refine_cuts(proposals, lines, vetoes=vetoes):
-        block = [line for line in lines if span.start <= line.start < span.end]
-        appeal = next((i for i, line in enumerate(block) if APPEAL.search(line.text)), None)
-        if appeal is not None:
-            read = _subscription_read(block, appeal, lines)
-            if read is not None and read[1] <= span.end:
-                start, end = read
-                split = _sponsor_end(block, start)
-                if split is not None and span.start < split <= block[start].start:
-                    cuts.append((span.start, split))
-                else:
-                    cuts.extend(_offers(block[:start], block[start].start))
-                cuts.append((block[start].start, end))
-                # Keep intervening commentary. A new pitch needs its own evidence.
-                for i, line in enumerate(block):
-                    if line.start < end:
-                        continue
-                    if RETURN.search(line.text) or SURVEY.search(line.text):
-                        break
-                    if APPEAL.search(line.text) or SPONSOR.match(line.text.strip()):
-                        cuts.extend(_offers(block[i:], span.end))
-                        break
-                continue
-            split = _sponsor_end(block, appeal)
-            if split is not None and span.start < split <= span.end:
-                cuts.append((span.start, split))
-                block = block[appeal:]
-            # Offer boundaries deliberately skip splice padding into surrounding discussion.
-            cuts.extend(_offers(block, span.end))
-        else:
+        # Preserve transcript order when a later line starts slightly before the
+        # opening credit. Only use interior overlaps, never extend the cut.
+        indices = [i for i, line in enumerate(lines) if span.start <= line.start < span.end]
+        if not indices:
             normal.append(span)
+            continue
+        block = [
+            row
+            for row in lines[indices[0] : indices[-1] + 1]
+            if row.end > span.start and row.start < span.end
+        ]
+        appeal = next((i for i, line in enumerate(block) if APPEAL.search(line.text)), None)
+        if appeal is None:
+            offer = _discussion_offer(block)
+            if offer and span.start <= offer[0] < offer[1] <= span.end:
+                cuts.append(offer)
+            else:
+                normal.append(span)
+            continue
+        reward_end = _reward_end(block, appeal)
+        if reward_end is not None:
+            # An earlier sign-off may overlap the first sponsor's timestamp.
+            start = max(span.start, lines[indices[0] - 1].end) if indices[0] else span.start
+            if start < reward_end:
+                cuts.append((start, min(reward_end, span.end)))
+        else:
+            cuts.extend(_membership_break(block, appeal, lines, span))
     cuts.extend((s.start, s.end) for s in plan_cuts(normal, result.duration, lines))
     return [[a, b] for a, b in _trim(_union(cuts), result)]

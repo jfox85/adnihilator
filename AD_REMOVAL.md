@@ -388,11 +388,16 @@ the same model response and applies existing cut refinement. As in normal
 refinement, reviewer vetoes constrain extensions and joins. They do not
 automatically reject an overlapping model proposal.
 
-Protection version 4 applies English cues for mixed opening lines, returns to
+Protection version 5 applies English cues for mixed opening lines, returns to
 the show and repeated sponsor URLs. In membership and listener appeals it
 keeps only clusters of complete lines near an explicit price, trial, coupon
 or ad-free offer. Cuts start at the first offer and stop before surveys.
 Cuts under five seconds are dropped.
+
+A long exchange with multiple questions and a reply may contain a brief
+offer. When the proposal has no sponsor credit and a single late sales
+link followed by code or waitlist details, the reviewer cuts just the link
+and contiguous offer details. This preserves the surrounding discussion.
 
 The reviewer can remove a full third-party membership read inside a model
 proposal when the transcript provides supporting evidence.
@@ -403,10 +408,21 @@ proposal when the transcript provides supporting evidence.
   can identify the sponsor. That line stays outside the membership cut.
 - A host offers a discount through a referral link and repeats the same
   host and product path after short offer details. The product must match
-  the sponsor credit or be named near the opening of the read.
+  the sponsor credit or be named near the opening of the read. A credited
+  advertiser can also put the discount before the link. A spoken discount
+  with a missing percent sign needs a code prompt, matching product and
+  matching spoken domain.
 - An opening invitation to try a named app matches a download and enrollment
   request at the brand's domain. A spelled-out closing link can differ by
   one omitted vowel if the campaign path also matches.
+
+The reviewer treats loyalty rewards as commercial only when it finds a
+sales URL and a nearby disclaimer. A new sponsor credit after a membership
+starts a separate check for that advertiser's closing offer. A later line
+can start before the opening credit due to overlapping transcript timings.
+Interior overlaps still provide evidence in transcript order. Cuts stay
+inside the refined proposal and the rewards rule protects any overlap
+with the previous line.
 
 Evidence stops at a new sponsor, a long gap, a return, a survey or signs of a
 podcast membership such as "our membership" or an ad-free feed. Earlier
@@ -466,7 +482,7 @@ validation errors, or an unsafe timeline. No cut can exceed 600 seconds and
 the total cannot exceed a third of the recording. A valid empty plan keeps
 the whole recording. Successful review replaces the baseline plan, including
 where the two disagree. The same refinement and veto semantics apply as in
-shadow protection version 4. Already protected intervals bypass further snapping.
+shadow protection version 5. Already protected intervals bypass further snapping.
 
 The worker reports `sonnet` as the completion source on success. The local
 detection artifact contains the chosen spans, original detector name and a

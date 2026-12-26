@@ -243,10 +243,10 @@ class TestConservative:
         post.assert_called_once()
         assert record["shadow"] == [[0, 29.15]]
         assert record["conservative"] == expected
-        assert record["protection_version"] == 4
+        assert record["protection_version"] == 5
         assert json.loads(artifact.read_text()) == data
 
-    @pytest.mark.parametrize("version", [None, 1, 2, 3])
+    @pytest.mark.parametrize("version", [None, 1, 2, 3, 4])
     def test_replay_legacy_decision(
         self, artifact: Path, tmp_path: Path, version: int | None
     ) -> None:
@@ -588,6 +588,134 @@ class TestConservative:
             "Annual membership is $15 at pine.com.",
         ]
         assert self._plan(artifact, lines) == [[6, 12]]
+
+    def test_dialogue_around_waitlist(self, artifact: Path) -> None:
+        """Preserve both sides of a brief offer inside a long product discussion."""
+        lines = [
+            "I used one last year.",
+            "What changed?",
+            "Yeah, good question.",
+            "They redesigned the motor.",
+            "How does it work?",
+            "It runs off batteries.",
+            "That helps.",
+            "We tried the original.",
+            "It had a cord.",
+            "I remember.",
+            "Go to shop.com.",
+            "Use a code to skip the waitlist.",
+            "The one they gave us is PINE.",
+            "We had the old motor.",
+            "It was pretty loud.",
+        ]
+        assert self._plan(artifact, lines) == [[30, 39]]
+        lines[0] = "Sponsored by Shop."
+        assert self._plan(artifact, lines) == [[0, 45]]
+
+    @pytest.mark.parametrize(
+        "offer,closing,expected",
+        [
+            ("Go to host.com slash pine for an extra $10 off.", "That's host.com/pine.", [[0, 12]]),
+            ("Get 15% off at host.com/pine.", "That's 15% off at host.com slash Pine.", [[0, 12]]),
+            ("Go to host.com/pine for $10 off.", "That's host.com/oak.", [[6, 12]]),
+            ("Get 15% off at host.com/pine.", "That's other.com/pine.", [[6, 12]]),
+            ("Get 15% off at host.com/oak.", "That's host.com/oak.", [[6, 12]]),
+        ],
+    )
+    def test_credited_referral_variants(
+        self, artifact: Path, offer: str, closing: str, expected: list[list[float]]
+    ) -> None:
+        """Require matching host, product and sponsor before expanding a referral."""
+        assert (
+            self._plan(artifact, ["Sponsored by Pine.", "Membership perks.", offer, closing])
+            == expected
+        )
+
+    @pytest.mark.parametrize("domain,expected", [("red fox", [[0, 12]]), ("redbox", [])])
+    def test_spoken_discount(
+        self, artifact: Path, domain: str, expected: list[list[float]]
+    ) -> None:
+        """A missing percent sign needs a code and the credited product in both lines."""
+        lines = [
+            "Sponsored by Red Fox.",
+            "Explore the trails.",
+            "Try Red Fox and use the code",
+            f"SPRING for 20 off your membership at {domain} dot com",
+        ]
+        assert self._plan(artifact, lines) == expected
+
+    def test_separate_advertisers(self, artifact: Path) -> None:
+        """Leave the ambiguous pitch and host commentary outside independent sponsor reads."""
+        lines = [
+            "Membership helps us.",
+            "Here's a story.",
+            "Sponsored by Oak.",
+            "Apply today at joinoak.com/show.",
+            "That's J O I N O A K dot com slash show.",
+            "Terms and limitations apply.",
+            "I used to work there.",
+            "Sponsored by Pine.",
+            "Visit pine.com.",
+            "Our closing thoughts.",
+        ]
+        assert self._plan(artifact, lines) == [[6, 18], [21, 27]]
+
+    @pytest.mark.parametrize("line", ["Visit other.com.", "Back to the show.", "Listener survey."])
+    def test_unconfirmed_following_sponsor(self, artifact: Path, line: str) -> None:
+        """Do not borrow an unrelated link or continue after an explicit return."""
+        lines = ["Membership news.", "Sponsored by Pine.", line, "We will be right back."]
+        assert self._plan(artifact, lines) == []
+
+    @pytest.mark.parametrize(
+        "pitch,expected",
+        [
+            ("Membership rewards points.", [[0, 9]]),
+            ("Our membership rewards our listeners.", []),
+            ("Membership rewards include our podcast membership.", []),
+            ("Membership rewards. Back to the show.", []),
+        ],
+    )
+    def test_loyalty_reward_close(
+        self, artifact: Path, pitch: str, expected: list[list[float]]
+    ) -> None:
+        """An advertiser's rewards program ends at its disclaimer before discussion."""
+        lines = [pitch, "Learn more at oak.com.", "Terms apply.", "My thoughts.", "Visit news.com."]
+        assert self._plan(artifact, lines) == expected
+
+    def test_overlapping_signoff(self, artifact: Path) -> None:
+        """A rewards ad must not cut into the previous sign-off's overlapping time."""
+        data = json.loads(artifact.read_bytes())
+        rows = [
+            (0, 8, "Until next week."),
+            (6, 11, "Earn membership rewards points."),
+            (11, 15, "Visit pine.com."),
+            (15, 17, "Terms apply."),
+        ]
+        data["segments"] = [
+            {"index": i, "start": a, "end": b, "text": t} for i, (a, b, t) in enumerate(rows)
+        ]
+        artifact.write_text(json.dumps(data))
+        with patch("httpx.post", return_value=reply('{"ads":[{"first":1,"last":3}]}')):
+            record = shadow.compare(artifact, artifact.parent / "out")
+        assert record["conservative"] == [[8, 17]]
+
+    def test_overlapping_interior_line(self, artifact: Path) -> None:
+        """A timestamp inversion must not create a false gap or expand the opening."""
+        data = json.loads(artifact.read_bytes())
+        rows = [
+            (0, 6, "Welcome."),
+            (6, 8, "Sponsored by Oak."),
+            (5, 12, "Here's what's included."),
+            (12, 16, "Membership perks."),
+            (16, 19, "Only $5 at oak.com."),
+        ]
+        data["segments"] = [
+            {"index": i, "start": a, "end": b, "text": t} for i, (a, b, t) in enumerate(rows)
+        ]
+        artifact.write_text(json.dumps(data))
+        with patch("httpx.post", return_value=reply('{"ads":[{"first":1,"last":4}]}')):
+            record = shadow.compare(artifact, artifact.parent / "out")
+        assert record["conservative"] == [[6, 19]]
 
     @staticmethod
     def _plan(
