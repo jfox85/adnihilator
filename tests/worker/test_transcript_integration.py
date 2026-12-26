@@ -156,3 +156,40 @@ def test_recovery_lease_renews_inside_download_and_external_fetch(daemon, monkey
     daemon.process_transcript_job(dict(id='e1', podcast_id='p1', guid='guid', original_audio_url='https://fixture.example/audio', source_url='https://fixture.example/page', claim_id='attempt'))
     assert daemon.api_client.heartbeat_transcript.call_count >= 4
     daemon.api_client.publish_transcript.assert_called_once()
+
+
+class TestExternalTiming:
+    """Mismatched external timelines must not become splice or recovery data."""
+
+    @pytest.mark.parametrize("recovery", [False, True])
+    def test_outside_recording_falls_back(
+        self, daemon: WorkerDaemon, monkeypatch: pytest.MonkeyPatch, recovery: bool
+    ) -> None:
+        """Check all segments, even if the last one appears in bounds."""
+        bad = [
+            TranscriptSegment(index=0, start=0, end=291, text="Other recording"),
+            TranscriptSegment(index=1, start=90, end=96, text="Within duration"),
+        ]
+        local = [TranscriptSegment(index=0, start=0, end=95, text="Original recording")]
+        transcribe = Mock(return_value=local)
+        monkeypatch.setattr(module, "transcribe_audio_parakeet", transcribe)
+        monkeypatch.setattr(module, "fetch_recovery_external", Mock(return_value=bad))
+        monkeypatch.setattr(module, "fetch_external_transcript", Mock(return_value=bad))
+        monkeypatch.setattr(module, "extract_ad_timestamps", Mock(return_value=[]))
+        daemon.config.gemini = SimpleNamespace(enabled=False)
+        daemon._get_gemini_client = Mock(return_value=None)
+        data = dict(id="e1", podcast_id="p1", guid="guid", original_audio_url="https://example.com/audio",
+                    source_url="https://example.com/page")
+        if recovery:
+            daemon.process_transcript_job(dict(data, claim_id="attempt"))
+        else:
+            daemon.process_job(EpisodeJob(**data, title="fixture"))
+        transcribe.assert_called_once()
+        daemon.api_client.publish_transcript.assert_called_once()
+
+    def test_tolerance(self) -> None:
+        """Use the document validator's inclusive tolerance."""
+        lines = [TranscriptSegment(index=0, start=0, end=102, text="Ending")]
+        assert module._usable_external(lines, 100) is lines
+        lines[0].end = float("nan")
+        assert module._usable_external(lines, 100) is None

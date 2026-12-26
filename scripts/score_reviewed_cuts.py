@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from adnihilator.cut_refinement import refine_cuts
+from adnihilator.cut_refinement import refine_boundaries, refine_cuts
 from adnihilator.models import AdSpan, DetectionResult
 from adnihilator.splice import plan_cuts
 
@@ -55,14 +55,15 @@ def score(path: Path, case: dict, *, refine: bool = False) -> None:
     print(case["title"])
     cuts = intervals(result.ad_spans)
     if refine:
-        if result.model_info.get("detection_source") != "parallel" or result.model_info.get(
-            "cut_refinement"
-        ):
-            raise ValueError("Expected an unrefined parallel artifact")
+        version = result.model_info.get("cut_refinement", 0)
+        if result.model_info.get("detection_source") != "parallel" or version not in (0, 1):
+            raise ValueError("Expected a parallel artifact from before refinement v2")
+        intervals_vetoed = result.model_info["review_vetoes"] if version else case["vetoes"]
         vetoes = [
-            AdSpan(start=a, end=b, confidence=0, reason="review veto") for a, b in case["vetoes"]
+            AdSpan(start=a, end=b, confidence=0, reason="review veto") for a, b in intervals_vetoed
         ]
-        spans = refine_cuts(result.ad_spans, result.segments, vetoes=vetoes)
+        refine_step = refine_boundaries if version else refine_cuts
+        spans = refine_step(result.ad_spans, result.segments, vetoes=vetoes)
         baseline, cuts = cuts, intervals(spans)
         ads = [(result.segments[a].start, result.segments[b].end) for a, b in case["remove"]]
         for s in spans:

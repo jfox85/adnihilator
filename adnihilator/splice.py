@@ -228,6 +228,8 @@ def _snap_span_to_transcript(
     # A protected return or a matched copy has a hard transcript edge.
     if "editorial_return" in span.sources:
         end = min(end, span.end)
+    if "anchored_intro" in span.sources or "sponsor_return" in span.sources:
+        start = span.start
     if "repeated_copy" in span.sources:
         start, end = span.start, span.end
 

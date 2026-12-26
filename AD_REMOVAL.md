@@ -315,3 +315,28 @@ Areas for potential enhancement:
 2. **Speaker diarization** - Distinguish host reads from guest speech
 3. **Ad network fingerprinting** - Detect known dynamically-inserted ads by audio signature
 4. **More external transcript sources** - Support additional podcast platforms (e.g., Spotify, Apple Podcasts)
+
+## Auditing parallel cuts (refinement version 2)
+
+The worker records the reasons for requesting the existing candidate review
+in `model_info.review_reasons`. The review receives snippets from proposed
+ads. Its optional `review_confidence` is the model's assessment before local
+boundary changes. A null value means there was no score. This number cannot
+measure ads missed entirely. No additional full-transcript call is made.
+
+The global splice threshold remains 0.35. Only keyword-only proposals from
+0.35 up to 0.40 are held back and recorded in `held_keyword_cuts`. The
+boundary pass protects host returns, separates matching sponsor credits
+around commentary, and skips brief release notes without a pitch. It can
+recover an earlier sponsor introduction when a high-confidence audio-backed
+cut contains the same brand's closing offer, two more brand mentions precede
+the cut, and the transcript is continuous. It respects review vetoes.
+
+To evaluate private version 1 artifacts with the new pass, run the scorer
+once without and once with `--refine`. It reads the recorded vetoes, checks
+the transcript checksum, applies splice snapping, and rejects new deletions
+outside labeled ads. Labels and original transcripts stay local.
+
+```bash
+PYTHONPATH=. python scripts/score_reviewed_cuts.py data/artifacts --cases "$LABELS" --refine
+```

@@ -51,7 +51,7 @@ def _snapshot() -> dict[str, float]:
     if mlx is not None:
         for key in ("active", "cache", "peak"):
             with suppress(Exception):
-                readings[f"mlx_{key}"] = getattr(mlx, f"get_{key}_memory")()
+                readings[f"mlx_{key}"] = int(getattr(mlx, f"get_{key}_memory")())
     return {key: round(value / 2**20, 2) for key, value in readings.items()}
 
 
@@ -70,6 +70,7 @@ def job_memory(kind: str, episode_id: str) -> Iterator[None]:
         with suppress(Exception):
             now = time.monotonic()
             record = {
+                "timestamp": int(time.time()),
                 "pid": os.getpid(),
                 "job": next(_JOBS),
                 "episode_id": episode_id,

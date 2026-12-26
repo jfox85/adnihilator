@@ -24,7 +24,7 @@ _OFFER = re.compile(
 _BREAK = re.compile(
     r"\b(?:back to|welcome back|we're back|after this|take a break)\b", re.IGNORECASE
 )
-_TAGS = {"repeated_copy", "continuous_read", "editorial_return"}
+_TAGS = {"repeated_copy", "continuous_read", "editorial_return", "anchored_intro", "sponsor_return"}
 
 
 def _trim_return(span: AdSpan, lines: list[TranscriptSegment]) -> AdSpan:
@@ -207,7 +207,7 @@ def refine_cuts(
     blocked = list(vetoes or [])
     approved = []
     for span in sorted(spans, key=lambda s: s.start):
-        if span.confidence < DEFAULT_MIN_CONFIDENCE:
+        if span.confidence < DEFAULT_MIN_CONFIDENCE or weak_keyword_cut(span):
             blocked.append(span)
             continue
         trimmed = _trim_return(span, lines)
@@ -232,4 +232,167 @@ def refine_cuts(
         approved.append(trimmed)
     kept = [s for s in spans if s.confidence < DEFAULT_MIN_CONFIDENCE]
     repeats = _repeat_spans(approved, lines, blocked)
-    return sorted(kept + approved + repeats, key=lambda s: s.start)
+    initial = sorted(kept + approved + repeats, key=lambda s: s.start)
+    return refine_boundaries(initial, lines, vetoes=blocked)
+
+
+# Version 2 runs after the original repeat/read pass, including in offline
+# replay. Never let a newly expanded cut seed another deletion.
+_HOST_INTRO = re.compile(
+    r"^(?:(?:this|our|today's) (?:show|podcast|episode)(?: of [\w '’-]{1,60})?"
+    r"(?: today)?(?: is)? )?(?:brought to you by|sponsored by) "
+    r"([a-z]+(?: [a-z]+){0,2})[.!]?$",
+    re.I,
+)
+_CTA = re.compile(r"\b(?:discover more|learn more|visit|go to|try|sign up|get started)\b", re.I)
+_FEATURE = re.compile(
+    r"^(?:now for )?(today['’]s [\w -]{2,40}?) (?:is |was )?brought to you by (\w+)",
+    re.I,
+)
+_HOST_RESUMES = re.compile(
+    r"^(?:(?:so |well, )?let's get to (?:it|spoilers|our (?:review|interview))\b|"
+    r"(?:we're|we are) (?:going to|gonna) start by talking about\b|"
+    r"(?:do )?you want to hear (?:a |another )?(?:funny )?story\b)",
+    re.I,
+)
+
+
+def _recover_intro(span: AdSpan, lines: list[TranscriptSegment], blocked: list[AdSpan]) -> AdSpan:
+    """Recover a clipped read only with matching intro, repeated brand and closing CTA."""
+    if (
+        span.confidence < 0.9
+        or "gemini" not in span.sources
+        or span.end - span.start > 120
+        or _TAGS.intersection(span.sources)
+    ):
+        return span
+    block = [s for s in lines if span.end - 225 <= s.start < span.end]
+    for i in reversed(range(len(block))):
+        intro = block[i]
+        match = _HOST_INTRO.fullmatch(intro.text.strip())
+        if not match:
+            continue
+        if (
+            not 15 <= span.start - intro.start <= 155
+            or _blocked(intro.start, span.start, blocked)
+            or (i and block[i - 1].end > intro.start)
+        ):
+            return span
+        brand = match[1].lower()
+        domain = brand.replace(" ", "")
+        if len(domain) < 6 or not _tokens(intro):
+            return span
+        name = re.compile(rf"\b(?:{re.escape(brand)}|{domain})\b", re.I)
+        url = re.compile(rf"\b{domain}(?:\.com| dot com)\b", re.I)
+        mentions = 0
+        closing_offer = False
+        cursor = intro.end
+        for line in block[i + 1 :]:
+            text = line.text.strip()
+            if (
+                not _tokens(line)
+                or not -0.5 <= line.start - cursor <= 2
+                or _BREAK.search(text)
+                or _RETURN.search(text)
+                or _HOST_RESUMES.match(text)
+                or _SPONSOR.search(text)
+            ):
+                return span
+            cursor = line.end
+            if line.end <= span.start and name.search(text):
+                mentions += 1
+            if (
+                max(span.start, span.end - 30) <= line.start
+                and line.end <= span.end
+                and url.search(text)
+                and (_CTA.search(text) or _OFFER.search(text))
+            ):
+                closing_offer = True
+        if mentions >= 2 and closing_offer:
+            return span.model_copy(
+                update={"start": intro.start, "sources": [*span.sources, "anchored_intro"]}
+            )
+        break
+    return span
+
+
+def _protect_discussion(span: AdSpan, lines: list[TranscriptSegment]) -> list[AdSpan]:
+    """Protect host returns and commentary between matching sponsor credits."""
+    block = [s for s in lines if s.end > span.start and s.start < span.end]
+    credits = [(i, m) for i, s in enumerate(block) if (m := _FEATURE.match(s.text.strip()))]
+    if len(credits) == 2:
+        (first, opening), (last, closing) = credits
+        if opening[1].lower() == closing[1].lower() and opening[2].lower() == closing[2].lower():
+            for line in block[first + 1 : last]:
+                if (
+                    re.match(
+                        r"^(?:I (?:think|thought|asked)|we (?:talked|discussed))\b",
+                        line.text.strip(),
+                        re.I,
+                    )
+                    and span.start < line.start <= block[last].start - 10
+                ):
+                    return [
+                        span.model_copy(
+                            update={
+                                "end": line.start,
+                                "sources": [*span.sources, "editorial_return"],
+                            }
+                        ),
+                        span.model_copy(
+                            update={
+                                "start": block[last].start,
+                                "sources": [*span.sources, "sponsor_return"],
+                            }
+                        ),
+                    ]
+    # A host returning after a close is stronger evidence than a model's
+    # estimated end. Don't strand a subsequent pitch in the same window.
+    close = None
+    boundary = None
+    for line in block:
+        text = line.text.strip()
+        if _SPONSOR.search(text) or _OFFER.search(text) or ".com" in text.lower():
+            close = line.end
+            boundary = None
+        elif close is not None and boundary is None and 0 <= line.start - close <= 10:
+            if _HOST_RESUMES.match(text) and line.start > span.start:
+                boundary = line.start
+    if boundary is not None:
+        return [
+            span.model_copy(
+                update={"end": boundary, "sources": [*span.sources, "editorial_return"]}
+            )
+        ]
+    return [span]
+
+
+def weak_keyword_cut(span: AdSpan) -> bool:
+    """Identify marginal keyword-only cuts that would otherwise reach the splicer."""
+    return span.sources == ["keywords"] and DEFAULT_MIN_CONFIDENCE <= span.confidence < 0.4
+
+
+def refine_boundaries(
+    spans: list[AdSpan], segments: list[TranscriptSegment], *, vetoes: list[AdSpan] | None = None
+) -> list[AdSpan]:
+    """Apply the second-pass protections to previously reviewed parallel decisions."""
+    lines = sorted(segments, key=lambda s: s.start)
+    blocked = [*spans, *(vetoes or [])]
+    result = []
+    for span in spans:
+        if span.confidence < DEFAULT_MIN_CONFIDENCE:
+            result.append(span)
+            continue
+        if weak_keyword_cut(span):
+            continue
+        # A release date and viewing platforms alone are editorial information.
+        if span.sources == ["gemini"] and span.end - span.start <= 12:
+            text = " ".join(s.text for s in lines if s.start < span.end and s.end > span.start)
+            if (
+                re.search(r"\bavailable\b.{1,120}\bvideo on demand\b", text, re.I)
+                and not (_OFFER.search(text) or _SPONSOR.search(text) or _CTA.search(text))
+            ):
+                continue
+        span = _recover_intro(span, lines, blocked)
+        result.extend(_protect_discussion(span, lines))
+    return result
