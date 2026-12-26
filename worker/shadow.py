@@ -80,7 +80,17 @@ def _protect(record: dict[str, Any], result: DetectionResult, proposals: list[Ad
     record["protection_version"] = shadow_protections.VERSION
 
 
-def _request(model: str, rows: str) -> ChatCompletion:
+def transcript_rows(result: DetectionResult) -> str:
+    """Build the same bounded text-only input for production and shadow."""
+    if not any(s.text.strip() for s in result.segments):
+        raise ValueError("Missing transcript")
+    rows = json.dumps([[i, s.text] for i, s in enumerate(result.segments)], ensure_ascii=False)
+    if len(rows.encode()) > 900_000:
+        raise ValueError("Transcript too large for a single review")
+    return rows
+
+
+def _request(model: str, rows: str, *, timeout: float = 240) -> ChatCompletion:
     key = os.environ.get("CLIPROXYAPI_API_KEY")
     if not key:
         raise ValueError("Missing local proxy credential")
@@ -95,7 +105,7 @@ def _request(model: str, rows: str) -> ChatCompletion:
             ],
             "max_tokens": 8192,
         },
-        timeout=httpx.Timeout(240, connect=5),
+        timeout=httpx.Timeout(timeout, connect=5),
         trust_env=False,
         follow_redirects=False,
     )
@@ -156,9 +166,7 @@ def compare(
     if cached_only:
         raise FileNotFoundError("No matching comparison")
 
-    rows = json.dumps([[i, s.text] for i, s in enumerate(result.segments)], ensure_ascii=False)
-    if len(rows.encode()) > 900_000:
-        raise ValueError("Transcript too large for a single review")
+    rows = transcript_rows(result)
     record = {
         "segments_sha256": digest,
         "fingerprint": fingerprint,

@@ -430,3 +430,32 @@ counts indicate coverage. Results include cached usage from the original runs.
 and $10 per million output tokens for [Sonnet 5.6](https://www.anthropic.com/claude/sonnet).
 It does not measure a subscription charge or remaining quota. Shadow usage
 is incremental because the ordinary detector still runs.
+
+## Production full-transcript review
+
+Set `ADNIHILATOR_PRODUCTION_REVIEW=sonnet` on the worker to use the conservative
+Sonnet plan for all jobs with a local Parakeet or Whisper transcript. This
+includes membership appeals. Description timestamp jobs, external transcripts
+and audio-only detection keep their existing routes. The production switch
+is independent of shadow selection. Both use the local CLIProxyAPI credential
+and Sonnet model route described above. Enabling production sends the same
+numbered text through that route before rendering.
+
+The existing detector must still succeed. Its plan is the fallback on a busy
+slot, a 15-second deadline, a missing credential, oversized input, model or
+validation errors, or an unsafe timeline. No cut can exceed 600 seconds and
+the total cannot exceed a third of the recording. A valid empty plan keeps
+the whole recording. Successful review replaces the baseline plan, including
+where the two disagree. The same refinement and veto semantics apply as in
+shadow version 2. Already protected intervals bypass further snapping.
+
+The worker reports `sonnet` as the completion source on success. The local
+detection artifact contains the chosen spans, original detector name and a
+`model_info.production_review` entry. It records elapsed time and either the
+fallback error class or the original intervals, model ordinals, protection
+version and subscription usage estimate. Baseline API costs stay separate.
+There is no second shadow request for a production attempt.
+
+To roll back, unset `ADNIHILATOR_PRODUCTION_REVIEW` and restart the idle
+worker. Preserve `ADNIHILATOR_SHADOW_MODE=all` for post-publication comparisons.
+Already published episodes are unaffected by the switch.
