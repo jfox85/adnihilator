@@ -243,10 +243,10 @@ class TestConservative:
         post.assert_called_once()
         assert record["shadow"] == [[0, 29.15]]
         assert record["conservative"] == expected
-        assert record["protection_version"] == 3
+        assert record["protection_version"] == 4
         assert json.loads(artifact.read_text()) == data
 
-    @pytest.mark.parametrize("version", [None, 1, 2])
+    @pytest.mark.parametrize("version", [None, 1, 2, 3])
     def test_replay_legacy_decision(
         self, artifact: Path, tmp_path: Path, version: int | None
     ) -> None:
@@ -403,6 +403,150 @@ class TestConservative:
         """An isolated three-second offer cannot expand across ambiguous or house copy."""
         assert self._plan(artifact, [opening, description, closing]) == []
 
+    @pytest.mark.parametrize(
+        "pitch,end",
+        [
+            (["Join for free at acme.com."], 9),
+            (
+                [
+                    "It's free to join.",
+                    "Visit acme.com.",
+                    "If you apply, say you heard about us here.",
+                    "Again, acme.com.",
+                ],
+                18,
+            ),
+            (["It's free to join.", "Visit acme.com.", "My opinion.", "Again, acme.com."], 12),
+            (["It's free to join.", "Visit macme.com."], 0),
+            (["It's free to join.", "Back to our show.", "Visit acme.com."], 0),
+            (["Our membership is free to join.", "Visit acme.com."], 0),
+            (["It's free to join.", "Listener survey.", "Visit acme.com."], 0),
+        ],
+    )
+    def test_free_membership(self, artifact: Path, pitch: list[str], end: int) -> None:
+        """A free offer needs the credited destination and a call to action."""
+        lines = ["Sponsored by Acme.", "Membership benefits.", *pitch, "Let's talk."]
+        assert self._plan(artifact, lines) == ([[0, end]] if end else [])
+
+    @pytest.mark.parametrize(
+        "ending,end",
+        [
+            ("That's J-O-I-N-P-I-N-E.com slash pod.", 12),
+            ("That's J-O-I-N-P-I-N.com slash pod.", 12),
+            ("That's J-O-I-N-P-I-N.com slash other.", 9),
+            ("That's J-O-I-N-O-A-K.com slash pod.", 9),
+            ("I would never join.", 9),
+        ],
+    )
+    def test_app_enrollment(self, artifact: Path, ending: str, end: int) -> None:
+        """Match app name and signup destination before following a spelled campaign."""
+        lines = [
+            "Check out Pine.",
+            "Membership benefits.",
+            "Download the Pine app and join at joinpine.com/pod.",
+            ending,
+        ]
+        assert self._plan(artifact, lines) == [[0, end]]
+
+    @pytest.mark.parametrize(
+        "opening,site",
+        [
+            ("We talked about Pine.", "joinpine.com"),
+            ("Check out Pine.", "joinpineapple.com"),
+            ("Check out Oak.", "joinpine.com"),
+        ],
+    )
+    def test_app_without_confirmation(self, artifact: Path, opening: str, site: str) -> None:
+        """No app exception for casual mentions or conflicting product names."""
+        assert (
+            self._plan(
+                artifact,
+                [opening, "Membership perks.", f"Download the Pine app and join at {site}."],
+            )
+            == []
+        )
+
+    @pytest.mark.parametrize(
+        "closing,expected_start",
+        [
+            ("Our site.com slash Pine Box.", 0),
+            ("Our site.com slash join.", 6),
+            ("Another site.com slash Pine Box.", 6),
+            ("My thoughts on our site.com slash Pine Box.", 6),
+        ],
+    )
+    def test_referral_path(self, artifact: Path, closing: str, expected_start: int) -> None:
+        """Require a second complete match of the host and the product."""
+        lines = [
+            "Pine Box delivers lunches.",
+            "Membership includes snacks.",
+            "Use my link at our site.com slash Pine Box to get $15 off.",
+            "Sign up today.",
+            closing,
+        ]
+        assert self._plan(artifact, lines) == [[expected_start, 15]]
+
+    @pytest.mark.parametrize(
+        "credit,gap,expected",
+        [
+            ("One last thought. This show is sponsored by Pine.", 0, [[3, 12]]),
+            ("One last thought. This show is sponsored by Pine.", 4, []),
+            ("One last thought. This show is sponsored by Oak.", 0, []),
+            ("I enjoy using Pine.", 0, []),
+        ],
+    )
+    def test_credit_outside_proposal(
+        self, artifact: Path, credit: str, gap: float, expected: list[list[float]]
+    ) -> None:
+        """A matching adjacent credit informs the decision but stays outside the cut."""
+        lines = [
+            credit,
+            "Some great classes.",
+            "Membership includes these.",
+            "Only $5 at pine.com.",
+        ]
+        assert self._plan(artifact, lines, first=1, gap=gap) == expected
+
+    @pytest.mark.parametrize(
+        "cue",
+        [
+            "Our membership is available.",
+            "Back to the show. Membership benefits.",
+            "Podcast membership benefits.",
+        ],
+    )
+    def test_house_referral(self, artifact: Path, cue: str) -> None:
+        """A matching referral cannot expand the narrow price cut across a protected cue."""
+        lines = [
+            "Pine offers a plan.",
+            cue,
+            "Use my link at radio.com/pine to get 25% off.",
+            "Radio.com/pine.",
+        ]
+        assert self._plan(artifact, lines) == [[6, 12]]
+
+    def test_referral_after_survey(self, artifact: Path) -> None:
+        """A survey stops even the narrower offer cut."""
+        lines = [
+            "Pine membership benefits.",
+            "Listener survey.",
+            "Use my link at radio.com/pine to get 25% off.",
+            "Radio.com/pine.",
+        ]
+        assert self._plan(artifact, lines) == []
+
+    @pytest.mark.parametrize("gap,expected_start", [(0, 9), (4, 7)])
+    def test_referral_setup(self, artifact: Path, gap: float, expected_start: int) -> None:
+        """Only include a setup before the brand mention following a distinct break."""
+        lines = [
+            "Earlier discussion.",
+            "A simple story.",
+            "Pine membership benefits.",
+            "Use my link at radio.com/pine to get 25% off.",
+            "Radio.com/pine.",
+        ]
+        assert self._plan(artifact, lines, first=1, gap=gap) == [[expected_start, 15 + gap]]
+
     def test_adjacent_reads_and_house_pitch(self, artifact: Path) -> None:
         """Separate two commercial reads from an appeal with its own offer."""
         lines = [
@@ -446,22 +590,25 @@ class TestConservative:
         assert self._plan(artifact, lines) == [[6, 12]]
 
     @staticmethod
-    def _plan(artifact: Path, lines: list[str]) -> list[list[float]]:
+    def _plan(
+        artifact: Path, lines: list[str], first: int = 0, gap: float = 0
+    ) -> list[list[float]]:
         data = json.loads(artifact.read_bytes())
         data["segments"] = [
             {
                 "index": i,
-                "start": i * 3,
-                "end": (i + 1) * 3,
+                "start": i * 3 + (gap if i >= first else 0),
+                "end": (i + 1) * 3 + (gap if i >= first else 0),
                 "text": t,
             }
             for i, t in enumerate(lines)
         ]
-        data["duration"] = len(lines) * 3
+        data["duration"] = len(lines) * 3 + gap
         artifact.write_text(json.dumps(data))
-        response = reply(json.dumps({"ads": [{"first": 0, "last": len(lines) - 1}]}))
+        response = reply(json.dumps({"ads": [{"first": first, "last": len(lines) - 1}]}))
         with patch("httpx.post", return_value=response) as post:
             result = shadow.compare(artifact, artifact.parent / "out")
         post.assert_called_once()
-        assert result["shadow"] == [[0, len(lines) * 3]]
+        if not first:
+            assert result["shadow"] == [[0, len(lines) * 3]]
         return result["conservative"]
