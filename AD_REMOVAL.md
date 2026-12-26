@@ -388,11 +388,19 @@ the same model response and applies existing cut refinement. As in normal
 refinement, reviewer vetoes constrain extensions and joins. They do not
 automatically reject an overlapping model proposal.
 
-Protection version 2 applies English cues for mixed opening lines, returns to
+Protection version 3 applies English cues for mixed opening lines, returns to
 the show and repeated sponsor URLs. In membership and listener appeals it
 keeps only clusters of complete lines near an explicit price, trial, coupon
 or ad-free offer. Cuts start at the first offer and stop before surveys.
 Cuts under five seconds are dropped.
+
+A generic membership can belong to a third-party subscription. To cut the
+full read, the reviewer requires an explicit sponsor credit and a matching
+brand domain with a price, discount, trial or coupon on the same or preceding
+line. It checks only the current read, stopping at another credit, a long gap,
+a return, a survey or signs of a podcast membership such as "our membership"
+or an ad-free feed. An earlier sponsor needs its own closing evidence. A later
+listener appeal still gets the narrower offer treatment.
 
 When a later appeal shares a proposal with a commercial, the reviewer looks for
 a sponsor introduction and a closing offer or destination. A repeated sales link
@@ -447,7 +455,7 @@ validation errors, or an unsafe timeline. No cut can exceed 600 seconds and
 the total cannot exceed a third of the recording. A valid empty plan keeps
 the whole recording. Successful review replaces the baseline plan, including
 where the two disagree. The same refinement and veto semantics apply as in
-shadow version 2. Already protected intervals bypass further snapping.
+shadow protection version 3. Already protected intervals bypass further snapping.
 
 The worker reports `sonnet` as the completion source on success. The local
 detection artifact contains the chosen spans, original detector name and a
