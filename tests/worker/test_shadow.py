@@ -217,7 +217,7 @@ class TestShadow:
 
 
 class TestConservative:
-    """Exercise the shadow-only policy through real transcript mapping and cache reads."""
+    """Exercise the shared policy through real transcript mapping and cache reads."""
 
     @pytest.mark.parametrize(
         "texts,expected",
@@ -243,10 +243,10 @@ class TestConservative:
         post.assert_called_once()
         assert record["shadow"] == [[0, 29.15]]
         assert record["conservative"] == expected
-        assert record["protection_version"] == 2
+        assert record["protection_version"] == 3
         assert json.loads(artifact.read_text()) == data
 
-    @pytest.mark.parametrize("version", [None, 1])
+    @pytest.mark.parametrize("version", [None, 1, 2])
     def test_replay_legacy_decision(
         self, artifact: Path, tmp_path: Path, version: int | None
     ) -> None:
@@ -365,6 +365,85 @@ class TestConservative:
     def test_after_repeated_url(self, artifact: Path, tail: list[str], end: float) -> None:
         """Follow only contiguous closing copy and preserve the first uncertain line."""
         assert self._plan(artifact, ["Visit shop.com.", "Shop.com."] + tail) == [[0, end]]
+
+    @pytest.mark.parametrize(
+        "credit,offer",
+        [
+            ("Sponsored by Acme.", ["Save 20% off any membership at acme.com."]),
+            (
+                "Our sponsor today is Pine Box.",
+                ["Annual membership is $30.", "Visit pine-box dot com."],
+            ),
+        ],
+    )
+    def test_commercial_membership(self, artifact: Path, credit: str, offer: list[str]) -> None:
+        """A named, priced third-party subscription ends before host discussion."""
+        lines = [credit, "Membership includes all the classes.", *offer]
+        end = len(lines) * 3
+        assert self._plan(artifact, lines + ["My thoughts.", "Thanks to our members."]) == [
+            [0, end]
+        ]
+
+    @pytest.mark.parametrize(
+        "opening,description,closing",
+        [
+            ("We like Acme.", "Membership benefits.", "Only $5 at acme.com."),
+            ("Sponsored by Acme.", "Membership benefits.", "Only $5 at macme.com."),
+            ("Sponsored by Acme.", "Membership benefits.", "Visit acme.com."),
+            ("Sponsored by Acme.", "Our premium membership.", "Only $5 at acme.com."),
+            ("Sponsored by Acme.", "Membership includes an ad-free feed.", "Only $5 at acme.com."),
+            ("Sponsored by Acme.", "Podcast membership benefits.", "Only $5 at acme.com."),
+            ("Sponsored by Acme.", "Back to our show.", "Membership is $5 at acme.com."),
+            ("Sponsored by Acme.", "Membership benefits.", "Sponsored by Oak. $5 at acme.com."),
+        ],
+    )
+    def test_ambiguous_membership(
+        self, artifact: Path, opening: str, description: str, closing: str
+    ) -> None:
+        """An isolated three-second offer cannot expand across ambiguous or house copy."""
+        assert self._plan(artifact, [opening, description, closing]) == []
+
+    def test_adjacent_reads_and_house_pitch(self, artifact: Path) -> None:
+        """Separate two commercial reads from an appeal with its own offer."""
+        lines = [
+            "Sponsored by Oak.",
+            "Details at shop.com.",
+            "That's O-A-K.",
+            "Again, shop.com.",
+            "Exclusions apply.",
+            "Visit the website for full terms.",
+            "This episode is brought to you by Pine.",
+            "Membership includes all the classes.",
+            "Get 15% off at pine.com.",
+            "That's 15% off at pine.com.",
+            "Head to pine.com for the latest offer.",
+            "Thanks to our members.",
+            "Our membership is $5.",
+            "Get bonus episodes.",
+            "Listener survey.",
+        ]
+        assert self._plan(artifact, lines) == [[0, 33], [36, 42]]
+
+    def test_subscription_then_return(self, artifact: Path) -> None:
+        """A later discussion of prices stays outside a closed subscription read."""
+        lines = [
+            "Sponsored by Pine.",
+            "Annual membership is $15 at pine.com.",
+            "Back to our show.",
+            "The membership cost $30.",
+            "It was a tough decision.",
+        ]
+        assert self._plan(artifact, lines) == [[0, 6]]
+
+    def test_previous_sponsor_needs_a_close(self, artifact: Path) -> None:
+        """A later sponsor's offer cannot validate the earlier introduction."""
+        lines = [
+            "Sponsored by Oak.",
+            "Let's talk about the episode.",
+            "Sponsored by Pine.",
+            "Annual membership is $15 at pine.com.",
+        ]
+        assert self._plan(artifact, lines) == [[6, 12]]
 
     @staticmethod
     def _plan(artifact: Path, lines: list[str]) -> list[list[float]]:

@@ -1,4 +1,4 @@
-"""Experimental Sonnet boundary rules for post-publication comparisons only."""
+"""Shared Sonnet boundary rules for production and shadow comparisons."""
 
 import re
 from itertools import pairwise
@@ -7,12 +7,16 @@ from adnihilator.cut_refinement import refine_cuts
 from adnihilator.models import AdSpan, DetectionResult, TranscriptSegment
 from adnihilator.splice import plan_cuts
 
-VERSION = 2
+VERSION = 3
 Plan = list[tuple[float, float]]
-APPEAL = re.compile(
-    r"\b(?:club|memberships?|our members|patreon|ad.free versions?|listener survey|support us)\b",
+HOUSE = re.compile(
+    r"\b(?:club|our members|patreon|ad.free versions?|listener survey|support us|"
+    r"our (?:premium |paid )?(?:memberships?|subscriptions?)|(?:podcast|show) memberships?|"
+    r"(?:member|subscriber)s?.only (?:episodes?|feed)|"
+    r"ad.free (?:episodes?|podcast|feed))\b",
     re.IGNORECASE,
 )
+APPEAL = re.compile(rf"{HOUSE.pattern}|\bmemberships?\b", re.IGNORECASE)
 PRICE = re.compile(
     r"\b(?:\d+% off|(?:\d+|ten|five) (?:bucks|dollars) (?:per|a) (?:month|year)|coupon code|ad.free versions?|free trial|weeks? free)\b|\$\d+",
     re.IGNORECASE,
@@ -52,12 +56,13 @@ LEGAL_COPY = re.compile(
     r"^(?:(?:terms|conditions|restrictions|exclusions)(?: and conditions)? (?:apply|may apply)|"
     r"(?:these|those) statements? (?:have|has) not been evaluated|"
     r"this product is not intended to|see (?:site|website|store) for (?:details|terms)|"
+    r"visit (?:the )?website for (?:full )?terms|"
     r"(?:void where prohibited|results may vary|while supplies last|new customers only|"
     r"not valid with|limited time offer|subject to (?:terms|availability|approval)))\b",
     re.IGNORECASE,
 )
 REPEAT = re.compile(
-    r"^(?:again|one more time|that['’]s|visit|go to|(?:and )?(?:make sure (?:you |to ))?tell them)\b",
+    r"^(?:again|one more time|that['’]s|visit|go to|head (?:over )?to|(?:and )?(?:make sure (?:you |to ))?tell them)\b",
     re.IGNORECASE,
 )
 REMINDER = re.compile(
@@ -109,6 +114,45 @@ def _after_url(rows: list[TranscriptSegment], index: int, domains: set[str]) -> 
     return end
 
 
+def _subscription_read(block: list[TranscriptSegment], appeal: int) -> tuple[int, float] | None:
+    """Confirm a generic membership inside one named sponsor's sales pitch."""
+    if HOUSE.search(block[appeal].text):
+        return None
+    for start in range(appeal, -1, -1):
+        text = block[start].text.strip()
+        credit = SPONSOR.match(text)
+        if credit:
+            break
+    else:
+        return None
+
+    # Tie the destination to this credit, never a previous advertiser or a partial name.
+    name = re.sub(r"^(?:today )?is ", "", text[credit.end() :].strip().lower())
+    brand = re.sub(r"[ -]", "", re.split(r"[.,!?:]", name)[0])
+    if not re.fullmatch(r"[a-z0-9]{3,}", brand):
+        return None
+
+    for i in range(start, len(block)):
+        line = block[i]
+        if (
+            line.end - block[start].start > 180
+            or (
+                i > start
+                and (SPONSOR.match(line.text.strip()) or line.start - block[i - 1].end > 3)
+            )
+            or HOUSE.search(line.text)
+            or SURVEY.search(line.text)
+            or RETURN.search(line.text)
+        ):
+            break
+        if i < appeal:
+            continue
+        domains = {d for d in _domains(line.text) if d.split(".")[0].replace("-", "") == brand}
+        if domains and any(PRICE.search(row.text) for row in block[max(start, i - 1) : i + 1]):
+            return start, _after_url(block, i, domains)
+    return None
+
+
 def _sponsor_end(block: list[TranscriptSegment], appeal: int) -> float | None:
     """Split a complete commercial off a later appeal only with evidence at both ends."""
     before = block[:appeal]
@@ -137,6 +181,16 @@ def _sponsor_end(block: list[TranscriptSegment], appeal: int) -> float | None:
         # A host's own pitch can lack a sponsor credit. Require the same sales
         # destination at both ends in that case, not two casual brand mentions.
         repeated = domains & _domains(block[i - 1].text)
+        # A short spelling reminder can separate the two links before the next credit.
+        if (
+            intro
+            and i >= 2
+            and block[i - 1].end - block[i - 1].start <= 3
+            and re.fullmatch(
+                r"(?:that['’]s )?(?:[a-z]-){2,}[a-z][.!]?", block[i - 1].text.strip(), re.IGNORECASE
+            )
+        ):
+            repeated |= domains & _domains(block[i - 2].text)
         if repeated and (intro or opening & repeated) and _repeat_link(line.text, repeated):
             return _after_url(before, i, repeated)
         if intro and CTA.search(line.text):
@@ -177,7 +231,8 @@ def _union(plan: Plan) -> Plan:
     """Return nonoverlapping windows with gaps preserved."""
     merged = []
     for start, end in sorted(plan):
-        if merged and start <= merged[-1][1]:
+        # Adjacent ASR timestamps can disagree by floating point roundoff.
+        if merged and start <= merged[-1][1] + 1e-9:
             start, prev = merged.pop()
             end = max(end, prev)
         merged.append((start, end))
@@ -224,6 +279,25 @@ def conservative_cuts(result: DetectionResult, proposals: list[AdSpan]) -> list[
         block = [line for line in lines if span.start <= line.start < span.end]
         appeal = next((i for i, line in enumerate(block) if APPEAL.search(line.text)), None)
         if appeal is not None:
+            read = _subscription_read(block, appeal)
+            if read is not None and read[1] <= span.end:
+                start, end = read
+                split = _sponsor_end(block, start)
+                if split is not None and span.start < split <= block[start].start:
+                    cuts.append((span.start, split))
+                else:
+                    cuts.extend(_offers(block[:start], block[start].start))
+                cuts.append((block[start].start, end))
+                # Keep intervening commentary. A new pitch needs its own evidence.
+                for i, line in enumerate(block):
+                    if line.start < end:
+                        continue
+                    if RETURN.search(line.text) or SURVEY.search(line.text):
+                        break
+                    if APPEAL.search(line.text) or SPONSOR.match(line.text.strip()):
+                        cuts.extend(_offers(block[i:], span.end))
+                        break
+                continue
             split = _sponsor_end(block, appeal)
             if split is not None and span.start < split <= span.end:
                 cuts.append((span.start, split))
