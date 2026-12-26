@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+DURATION_TOLERANCE_SECONDS = 2.0
 MAX_DOCUMENT_BYTES = 12 * 1024 * 1024
 
 
@@ -65,9 +66,9 @@ class TranscriptDocument(BaseModel):
     def validate_content(self) -> "TranscriptDocument":
         if len({s.index for s in self.segments}) != len(self.segments):
             raise ValueError("Duplicate source segment indices")
-        if self.duration and max(s.end for s in self.segments) > self.duration + 2:
+        if self.duration and max(s.end for s in self.segments) > self.duration + DURATION_TOLERANCE_SECONDS:
             raise ValueError("Transcript exceeds original duration")
-        if self.duration and any(span.end > self.duration + 2 for span in self.ad_spans):
+        if self.duration and any(span.end > self.duration + DURATION_TOLERANCE_SECONDS for span in self.ad_spans):
             raise ValueError("Ad span exceeds original duration")
         if len(self.canonical_bytes()) > MAX_DOCUMENT_BYTES:
             raise ValueError("Transcript document too large")

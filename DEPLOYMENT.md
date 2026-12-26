@@ -112,6 +112,25 @@ faster-whisper's pydantic_core is x86_64. The DevX dev environment runs native
 arm64 now (`.devx/python.sh`), so the production worker may be able to drop
 Rosetta. That hasn't been tested.
 
+### Verifying memory between jobs
+
+Every claimed audio or transcript job emits one `Job memory:` JSON record to
+the worker log, including failures. To compare recent samples on the same PID,
+run the following from the repository root.
+
+```bash
+grep '^Job memory: ' data/worker.log | tail -20 | cut -c13- | jq -c '[.pid,.job,.kind,.success,.elapsed_s,.before_mib.footprint,.after_mib]'
+```
+
+Compare `after_mib` with the next job's `before_mib` to see what remains
+after the worker settles. On macOS, use `footprint` for physical memory
+including Metal. RSS alone can miss retained GPU buffers. When MLX has loaded,
+`mlx_active` and `mlx_cache` measure live and cached allocations. The worker
+resets `mlx_peak` at job start when supported. A high peak during transcription
+is expected. Investigate upward drift in settled values over several jobs
+under one PID and check whether it follows failures. Missing counters are
+unavailable on that runtime. All memory fields are in MiB.
+
 ## Cloudflare R2
 
 **Bucket:** `adnihilator`

@@ -372,3 +372,29 @@ class TestRefinement:
         ):
             worker.process_job(job())
         assert refine.call_args.kwargs["vetoes"] == [rejected]
+
+    def test_artifact_tracks_evidence_and_held_cut(
+        self, worker: WorkerDaemon, tmp_path: Path,
+    ) -> None:
+        """The existing snippet review score must survive even when no cut is safe."""
+        worker.config.llm.provider = "none"
+        worker.config.gemini.enabled = True
+        worker.config.detection.parallel_enabled = True
+        worker.artifacts_dir = tmp_path
+        detector = GeminiAudioClient("synthetic-provider", model="gemini-2.5-flash")
+        detector._client = google_sdk(google_response({"ads": []}))
+        worker._get_gemini_client.return_value = detector
+        weak = AdSpan(start=20, end=45, confidence=.35, reason="outro", sources=["keywords"])
+        with (
+            pipeline(worker, "whisper", transcript()) as splice,
+            patch.object(worker, "_llm_merge_candidates", return_value=([weak], None)),
+            patch.object(worker, "_find_explicit_transcript_ad_spans", return_value=[]),
+            patch.object(worker, "_final_llm_review", return_value=([weak], {"overall_confidence": .42})),
+        ):
+            worker.process_job(job())
+        info = json.loads((tmp_path / "podcast" / "episode.json").read_text())["model_info"]
+        assert info["cut_refinement"] == 2
+        assert info["review_confidence"] == .42
+        assert "unknown_sponsors" in info["review_reasons"]
+        assert info["held_keyword_cuts"] == [[20, 45]]
+        assert splice.call_args.args[2] == []

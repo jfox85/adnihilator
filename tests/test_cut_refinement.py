@@ -193,3 +193,93 @@ class TestVetoes:
         lines = spot(200)
         lines[0].text = "Anyway. " + lines[0].text
         assert refine_cuts([cut(0, 20)], spot(0) + lines)[1].start == 205
+
+
+class TestReviewedBoundaries:
+    """Only strong independent evidence may authorize a longer deletion."""
+
+    @staticmethod
+    def _read() -> list[TranscriptSegment]:
+        return [
+            segment(0, "This episode of Example is brought to you by Garden Club."),
+            segment(5, "Choose a plan that fits your garden."),
+            segment(10, "Garden Club delivers your plants."),
+            segment(15, "Garden Club gives you free shipping."),
+            segment(20, "Save time when you order today."),
+            segment(25, "Visit gardenclub.com for your first box."),
+            segment(30, "You're listening to our show."),
+        ]
+
+    def test_recovers_matching_opening_and_pins_start(self) -> None:
+        """Preserve the host immediately before a cut, including after snapping."""
+        from adnihilator.splice import plan_cuts
+
+        lines = self._read()
+        for line in lines:
+            line.start += 5
+            line.end += 5
+        spans = refine_cuts([cut(25, 35)], [segment(0, "Before the break.")] + lines)
+        assert spans[0].start == 5 and "anchored_intro" in spans[0].sources
+        assert plan_cuts(spans, 60, lines)[0].start == 5
+        assert refine_cuts(spans, lines) == spans
+
+    def test_guarded_expansion(self) -> None:
+        """Vetoes, gaps, discussion, mixed introductions and unrelated URLs win."""
+        seed = [cut(20, 30)]
+        assert refine_cuts(seed, self._read(), vetoes=[cut(8, 9)]) == seed
+        weak = cut(3, 5).model_copy(update={"confidence": 0.25})
+        assert refine_cuts([weak, *seed], self._read()) == [weak, *seed]
+        for index, text in (
+            (0, "That's the news. This episode is brought to you by Garden Club."),
+            (1, "We're back from the break with Garden Club."),
+            (1, "This show is sponsored by another brand."),
+            (2, "Here are some tips about flowers."),
+            (5, "Visit mygardenclub.com for details."),
+            (5, "I read the comments on gardenclub.com."),
+        ):
+            lines = self._read()
+            lines[index].text = text
+            assert refine_cuts(seed, lines) == seed
+        assert refine_cuts(seed, self._read()[0:1] + self._read()[2:]) == seed
+        for overrides in ({"confidence": .7}, {"sources": ["keywords"]}):
+            spans = [seed[0].model_copy(update=overrides)]
+            assert refine_cuts(spans, self._read()) == spans
+
+    def test_weak_keyword_and_release_note(self) -> None:
+        """A second source or explicit pitch changes the evidence."""
+        weak = cut(0, 40).model_copy(update={"sources": ["keywords"], "confidence": .35})
+        assert refine_cuts([weak], self._read()) == []
+        for overrides in ({"confidence": .4}, {"sources": ["keywords", "gemini"]}):
+            accepted = weak.model_copy(update=overrides)
+            assert refine_cuts([accepted], self._read()) == [accepted]
+        note = segment(0, "Available next week in cinemas and on video on demand.")
+        assert refine_cuts([cut(0, 5)], [note]) == []
+        note.text += " Use code FILM for 30% off."
+        assert refine_cuts([cut(0, 5)], [note]) == [cut(0, 5)]
+
+    def test_bookended_feature(self) -> None:
+        """Separate the two credits and preserve both sides of the commentary."""
+        from adnihilator.splice import plan_cuts
+
+        lines = [
+            segment(0, "Now for today's big question brought to you by Example."),
+            segment(5, "Example makes everything easy."),
+            segment(10, "I think the best answer is something else.", 20),
+            segment(30, "Today's big question was brought to you by Example."),
+            segment(35, "Visit example.com."),
+        ]
+        spans = refine_cuts([cut(0, 40)], lines)
+        assert [(s.start, s.end) for s in plan_cuts(spans, 40, lines)] == [(0, 10), (30, 40)]
+        assert refine_cuts(spans, lines) == spans
+        lines[3].text = "Today's big question was brought to you by Another."
+        assert refine_cuts([cut(0, 40)], lines) == [cut(0, 40)]
+
+    def test_host_returns_after_partial_closer(self) -> None:
+        """An estimated cut may start inside the last line of the pitch."""
+        lines = [
+            segment(0, "Full terms at example.com."),
+            segment(10, "We're gonna start by talking about our guest."),
+        ]
+        assert refine_cuts([cut(1, 40)], lines)[0].end == 10
+        lines.append(segment(20, "Our next sponsor is Example."))
+        assert refine_cuts([cut(1, 40)], lines) == [cut(1, 40)]

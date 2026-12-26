@@ -20,7 +20,7 @@ from adnihilator.ad_timestamps import extract_ad_timestamps
 from adnihilator.chapters import remap_description_timestamps
 from adnihilator.audio import get_duration
 from adnihilator.config import load_config
-from adnihilator.cut_refinement import refine_cuts
+from adnihilator.cut_refinement import refine_cuts, weak_keyword_cut
 from adnihilator.external_transcript import fetch_external_transcript
 from adnihilator.models import AdSpan, DetectionResult, FinalAdReview, TranscriptAdDetection, TranscriptSegment
 from adnihilator.provider_errors import redact_secrets
@@ -29,9 +29,10 @@ from adnihilator.splice import splice_audio
 from adnihilator.sponsors import extract_sponsors
 from adnihilator.transcribe import transcribe_audio, transcribe_audio_parakeet
 from adnihilator.two_pass import two_pass_detect
-from adnihilator.transcript_document import TranscriptDocument
+from adnihilator.transcript_document import DURATION_TOLERANCE_SECONDS, TranscriptDocument
 
 from .client import WorkerClient, EpisodeJob
+from .memory import job_memory
 from .r2 import R2Client
 from .transcripts import stage, flush
 from .recovery import download_audio as download_recovery_audio, fetch_external as fetch_recovery_external, renew_lease
@@ -67,6 +68,18 @@ GEMINI_MAX_BOUNDARY_DRIFT_SECONDS = 15.0
 # Reported and transcript-localized durations may differ slightly because the
 # transcript omits silence/music. Larger ratios indicate unreliable boundaries.
 GEMINI_MAX_DURATION_RATIO = 2.5
+
+
+def _usable_external(
+    segments: list[TranscriptSegment] | None, duration: float,
+) -> list[TranscriptSegment] | None:
+    """Reject invalid source timing before using it for detection or recovery."""
+    if not segments or not any(s.text.strip() for s in segments):
+        return None
+    if any(not 0 <= s.start <= s.end <= duration + DURATION_TOLERANCE_SECONDS for s in segments):
+        print("    External transcript outside audio bounds, ignoring source timestamps")
+        return None
+    return segments
 
 
 class DetectionSafetyError(RuntimeError):
@@ -1531,6 +1544,7 @@ content cannot be recovered from the processed file."""
             final_spans.sort(key=lambda x: x.start)
 
             overall_confidence = result.overall_confidence
+            usage["overall_confidence"] = overall_confidence
             if overall_confidence is None:
                 print("    Final review confidence: not provided")
             else:
@@ -1688,14 +1702,23 @@ content cannot be recovered from the processed file."""
         already high-confidence, so the review pass would add cost without
         improving accuracy. Review only when a concrete signal remains.
         """
-        has_long_span = any((s.end - s.start) > LONG_AD_SPAN_THRESHOLD for s in ad_spans)
-        return bool(
-            missing_sponsors
-            or hunt_added
-            or validation_info.get("anomaly")
-            or validation_info.get("no_sponsors_in_description")
-            or has_long_span
-        )
+        return bool(WorkerDaemon._review_reasons(
+            ad_spans, missing_sponsors, hunt_added, validation_info
+        ))
+
+    @staticmethod
+    def _review_reasons(
+        ad_spans: list[AdSpan], missing_sponsors: list[str], hunt_added: bool, validation_info: dict,
+    ) -> list[str]:
+        """Record why snippet review is warranted, separately from its confidence."""
+        signals = {
+            "missing_sponsors": bool(missing_sponsors),
+            "hunt_added": hunt_added,
+            "anomaly": validation_info.get("anomaly"),
+            "unknown_sponsors": validation_info.get("no_sponsors_in_description"),
+            "long_span": any(s.end - s.start > LONG_AD_SPAN_THRESHOLD for s in ad_spans),
+        }
+        return [name for name, present in signals.items() if present]
 
     @staticmethod
     def _clamp_spans_to_duration(
@@ -2063,15 +2086,13 @@ range. If you cannot find any clear ad copy, return an empty list."""
                 segments = None
                 ad_spans = []
                 candidates = []
-                transcript_source = "whisper"
+                transcript_source = self.engine
 
                 # TIER 2a: Try external transcript first (FREE - if source_url available)
                 if job.source_url:
                     print("  Checking for external transcript...")
                     external_segments = fetch_external_transcript(job.source_url)
-                    segments = external_segments if external_segments and any(
-                        segment.text.strip() for segment in external_segments
-                    ) else None
+                    segments = _usable_external(external_segments, duration)
                     if segments:
                         # Determine source based on URL
                         if 'lexfridman.com' in job.source_url:
@@ -2235,6 +2256,9 @@ range. If you cannot find any clear ad copy, return an empty list."""
                         print(f"    Gemini cost: ${gemini_cost:.4f}")
 
                     review_vetoes = []
+                    review_confidence = None
+                    review_reasons = []
+                    held_cuts = []
                     if gemini_candidates or keyword_candidates:
                         if segments:
                             print("  Merging with LLM...")
@@ -2330,11 +2354,11 @@ range. If you cannot find any clear ad copy, return an empty list."""
                             # high-confidence, so paying for a review pass adds
                             # cost without improving accuracy. Only review when
                             # there is a concrete signal worth resolving.
-                            needs_review = self._needs_final_review(
+                            review_reasons = self._review_reasons(
                                 ad_spans, missing, hunt_added, validation_info
                             )
 
-                            if needs_review:
+                            if review_reasons:
                                 print("  Running final LLM review...")
                                 self.api_client.update_progress(job.id, "reviewing")
                                 # Review can append merged spans to the input list.
@@ -2348,6 +2372,7 @@ range. If you cannot find any clear ad copy, return an empty list."""
                                                for cut in ad_spans)
                                 ]
                                 if review_usage:
+                                    review_confidence = review_usage.get("overall_confidence")
                                     review_cost = self._calculate_llm_cost(
                                         provider=review_usage.get("provider", "openai"),
                                         model=review_usage.get("model", self.config.llm.model),
@@ -2400,6 +2425,7 @@ range. If you cannot find any clear ad copy, return an empty list."""
                         raise RuntimeError("Both Gemini and Whisper detection failed")
 
                     if segments and detection_source == "parallel":
+                        held_cuts = [[s.start, s.end] for s in ad_spans if weak_keyword_cut(s)]
                         ad_spans = refine_cuts(ad_spans, segments, vetoes=review_vetoes)
 
                     # Build combined llm_usage for reporting
@@ -2575,7 +2601,10 @@ range. If you cannot find any clear ad copy, return an empty list."""
                     model_info["whisper_model"] = self.whisper_model
                     model_info["device"] = self.device
                 if detection_source == "parallel":
-                    model_info["cut_refinement"] = 1
+                    model_info["cut_refinement"] = 2
+                    model_info["review_reasons"] = review_reasons
+                    model_info["review_confidence"] = review_confidence
+                    model_info["held_keyword_cuts"] = held_cuts
                     model_info["review_vetoes"] = [[s.start, s.end] for s in review_vetoes]
                 # Store raw Gemini candidates for debugging (before validation)
                 if raw_gemini_candidates:
@@ -2772,6 +2801,7 @@ range. If you cannot find any clear ad copy, return an empty list."""
             download_recovery_audio(data["original_audio_url"], path, lambda: progress(0))
             duration = get_duration(str(path))
             segments = fetch_recovery_external(data["source_url"], lambda: progress(0)) if data.get("source_url") else None
+            segments = _usable_external(segments, duration)
             source = "external" if segments else self.engine
             if not segments:
                 segments = (transcribe_audio_parakeet(str(path), duration=duration, progress_callback=progress) if self.engine == "parakeet"
@@ -2803,7 +2833,8 @@ range. If you cannot find any clear ad copy, return an empty list."""
                 return False
             self._audio_since_recovery = 0
             try:
-                self.process_transcript_job(data)
+                with job_memory("transcript", data["id"]):
+                    self.process_transcript_job(data)
             except Exception:
                 try:
                     self.api_client.fail_transcript(data["id"], data["claim_id"])
@@ -2813,7 +2844,8 @@ range. If you cannot find any clear ad copy, return an empty list."""
 
         self._audio_since_recovery = getattr(self, "_audio_since_recovery", 0) + 1
         try:
-            self.process_job(job)
+            with job_memory("audio", job.id):
+                self.process_job(job)
             return True
         except Exception as e:
             config = getattr(self, "config", None)
