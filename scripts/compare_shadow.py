@@ -52,6 +52,9 @@ def score(result: DetectionResult, case: dict, record: dict, replay_v2: bool) ->
     return {
         "baseline": metrics(baseline, ads, keep),
         "shadow": metrics(record["shadow"], ads, keep),
+        "conservative": metrics(record["conservative"], ads, keep),
+        "conservative_only": added_intervals(record["conservative"], baseline),
+        "baseline_only_vs_conservative": added_intervals(baseline, record["conservative"]),
         "shadow_only": added_intervals(record["shadow"], baseline),
         "baseline_only": added_intervals(baseline, record["shadow"]),
     }
@@ -71,7 +74,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     output = args.output or args.artifacts.parent / "shadow"
-    totals = {"baseline": Counter(), "shadow": Counter()}
+    totals = {name: Counter() for name in ("baseline", "shadow", "conservative")}
     usage = Counter()
     failed = 0
     for case in json.loads(args.cases.read_text()):
