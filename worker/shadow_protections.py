@@ -1,12 +1,13 @@
 """Experimental Sonnet boundary rules for post-publication comparisons only."""
 
 import re
+from itertools import pairwise
 
 from adnihilator.cut_refinement import refine_cuts
 from adnihilator.models import AdSpan, DetectionResult, TranscriptSegment
 from adnihilator.splice import plan_cuts
 
-VERSION = 1
+VERSION = 2
 Plan = list[tuple[float, float]]
 APPEAL = re.compile(
     r"\b(?:club|memberships?|our members|patreon|ad.free versions?|listener survey|support us)\b",
@@ -28,6 +29,121 @@ RESTART = re.compile(
     re.IGNORECASE,
 )
 URL = re.compile(r"\b([a-z0-9-]+(?:\.| dot )(?:com|net|org|io|co|ai))\b", re.IGNORECASE)
+SPONSOR = re.compile(
+    r"^(?:(?:this|our|today['’]s) (?:episode|podcast|show)(?: is)? )?"
+    r"(?:brought to you by|sponsored by|our sponsor|support (?:for .+ )?comes from)\b",
+    re.IGNORECASE,
+)
+CTA = re.compile(
+    r"\b(?:visit|go to|check out|sign up|get started|learn more|use code|try|you can get)\b",
+    re.IGNORECASE,
+)
+# Accept short, contiguous continuations of a closing URL, never a later isolated match.
+OFFER_COPY = re.compile(
+    r"^(?:(?:the |your )?(?:promo |offer |discount |coupon )code (?:is|for)|"
+    r"(?:use|enter|apply) (?:the |our )?(?:promo |offer |discount |coupon )?code|"
+    r"(?:(?:get|save|take) )?(?:up to )?\d+(?:%| percent) off|"
+    r"(?:save|get|take) \$\d+ off|"
+    r"(?:offer|promotion|discount|sale|deal) (?:expires|ends|valid|available)|"
+    r"(?:we )?thank(?:s| you)?\b.{0,60}\bfor (?:their support|supporting|sponsoring))\b",
+    re.IGNORECASE,
+)
+LEGAL_COPY = re.compile(
+    r"^(?:(?:terms|conditions|restrictions|exclusions)(?: and conditions)? (?:apply|may apply)|"
+    r"(?:these|those) statements? (?:have|has) not been evaluated|"
+    r"this product is not intended to|see (?:site|website|store) for (?:details|terms)|"
+    r"(?:void where prohibited|results may vary|while supplies last|new customers only|"
+    r"not valid with|limited time offer|subject to (?:terms|availability|approval)))\b",
+    re.IGNORECASE,
+)
+REPEAT = re.compile(
+    r"^(?:again|one more time|that['’]s|visit|go to|(?:and )?(?:make sure (?:you |to ))?tell them)\b",
+    re.IGNORECASE,
+)
+REMINDER = re.compile(
+    r"(?:(?:but |and )?(?:act now|hurry|don't wait|get (?:there|it) now)|"
+    r"one more time|again|(?:[a-z]-){2,}[a-z])[.!,]?",
+    re.IGNORECASE,
+)
+
+
+def _domains(text: str) -> set[str]:
+    return {d.replace(" dot ", ".") for d in URL.findall(text.lower())}
+
+
+def _repeat_link(text: str, domains: set[str]) -> bool:
+    """Recognize short restatements of the same destination."""
+    if len(text.split()) <= 18 and REPEAT.match(text) and domains & _domains(text):
+        return True
+    # ASR may spell out a domain using hyphens or spaces between letters.
+    compact = text.lower().replace(" dot ", ".").replace("-", "").replace(" ", "")
+    return any(
+        re.fullmatch(re.escape(domain.replace("-", "")) + r"(?:(?:slash|/)[\w/]+)?[.!]?", compact)
+        for domain in domains
+    )
+
+
+def _after_url(rows: list[TranscriptSegment], index: int, domains: set[str]) -> float:
+    """Keep contiguous ad copy inside the proposal and stop at uncertain material."""
+    end = rows[index].end
+    pending = False
+    for i in range(index + 1, len(rows)):
+        line = rows[i]
+        text = line.text.strip()
+        if (
+            line.start - rows[i - 1].end > 1
+            or line.end - line.start > 12
+            or RETURN.search(text)
+            or APPEAL.search(text)
+            or SURVEY.search(text)
+        ):
+            break
+        if OFFER_COPY.match(text) or LEGAL_COPY.match(text) or _repeat_link(text, domains):
+            end = line.end
+            pending = False
+        elif not pending and line.end - line.start <= 3 and REMINDER.fullmatch(text):
+            # Include one short reminder only if the following line confirms the read.
+            pending = True
+        else:
+            break
+    return end
+
+
+def _sponsor_end(block: list[TranscriptSegment], appeal: int) -> float | None:
+    """Split a complete commercial off a later appeal only with evidence at both ends."""
+    before = block[:appeal]
+    if (
+        not before
+        or before[-1].end - before[0].start > 180
+        or any(RETURN.search(line.text) or SURVEY.search(line.text) for line in before)
+        or any(y.start - x.end > 3 for x, y in pairwise(before))
+    ):
+        return None
+    intro = any(SPONSOR.match(line.text.strip()) for line in before[:2])
+    opening = {
+        domain for line in before[:3] if CTA.search(line.text) for domain in _domains(line.text)
+    }
+    for i in range(appeal - 1, 0, -1):
+        line = block[i]
+        if block[appeal].start - line.end > 12:
+            break
+        domains = _domains(line.text)
+        if line.end > block[appeal].start or line.end - line.start > 12:
+            continue
+        if intro and OFFER_COPY.match(line.text.strip()):
+            return line.end
+        if not domains:
+            continue
+        # A host's own pitch can lack a sponsor credit. Require the same sales
+        # destination at both ends in that case, not two casual brand mentions.
+        repeated = domains & _domains(block[i - 1].text)
+        if repeated and (intro or opening & repeated) and _repeat_link(line.text, repeated):
+            return _after_url(before, i, repeated)
+        if intro and CTA.search(line.text):
+            return line.end
+        if i >= 3 and opening & domains and CTA.search(line.text):
+            return line.end
+    return None
 
 
 def _trim(cuts: Plan, result: DetectionResult) -> Plan:
@@ -46,13 +162,11 @@ def _trim(cuts: Plan, result: DetectionResult) -> Plan:
             if RETURN.search(s.text):
                 end = s.start
                 break
-            if (
-                i
-                and (domains := URL.findall(s.text.lower()))
-                and len(s.text.split()) <= 10
-                and set(domains).intersection(URL.findall(rows[i - 1].text.lower()))
-            ):
-                end = s.end
+            if not i or len(s.text.split()) > 10:
+                continue
+            domains = set(URL.findall(s.text.lower())) & set(URL.findall(rows[i - 1].text.lower()))
+            if domains:
+                end = _after_url(rows, i, {d.replace(" dot ", ".") for d in domains})
                 break
         if end - start >= 5:
             output.append((start, end))
@@ -108,7 +222,12 @@ def conservative_cuts(result: DetectionResult, proposals: list[AdSpan]) -> list[
     cuts: Plan = []
     for span in refine_cuts(proposals, lines, vetoes=vetoes):
         block = [line for line in lines if span.start <= line.start < span.end]
-        if any(APPEAL.search(line.text) for line in block):
+        appeal = next((i for i, line in enumerate(block) if APPEAL.search(line.text)), None)
+        if appeal is not None:
+            split = _sponsor_end(block, appeal)
+            if split is not None and span.start < split <= span.end:
+                cuts.append((span.start, split))
+                block = block[appeal:]
             # Offer boundaries deliberately skip splice padding into surrounding discussion.
             cuts.extend(_offers(block, span.end))
         else:

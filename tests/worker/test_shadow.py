@@ -243,10 +243,13 @@ class TestConservative:
         post.assert_called_once()
         assert record["shadow"] == [[0, 29.15]]
         assert record["conservative"] == expected
-        assert record["protection_version"] == 1
+        assert record["protection_version"] == 2
         assert json.loads(artifact.read_text()) == data
 
-    def test_replay_legacy_decision(self, artifact: Path, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("version", [None, 1])
+    def test_replay_legacy_decision(
+        self, artifact: Path, tmp_path: Path, version: int | None
+    ) -> None:
         """Derive missing protection results offline, preserving cached costs and raw decisions."""
         output = tmp_path / "out"
         with patch("httpx.post", return_value=reply('{"ads":[{"first":1,"last":1}]}')) as post:
@@ -254,7 +257,10 @@ class TestConservative:
             assert current["conservative"] == [[9.85, 19.15]]
             (path,) = output.glob("*.json")
             legacy = dict(current)
-            del legacy["protection_version"], legacy["conservative"]
+            if version is None:
+                del legacy["protection_version"], legacy["conservative"]
+            else:
+                legacy.update(protection_version=version, conservative=[])
             path.write_text(json.dumps(legacy))
             assert shadow.compare(artifact, output, cached_only=True) == current
             assert json.loads(path.read_bytes()) == legacy
@@ -271,3 +277,112 @@ class TestConservative:
         with patch("httpx.post", return_value=reply('{"ads":[{"first":0,"last":2}]}')):
             record = shadow.compare(artifact, artifact.parent / "out")
         assert record["conservative"] == [[0, 6], [20, 29]]
+
+    @pytest.mark.parametrize(
+        "lines,expected",
+        [
+            (
+                [
+                    "This episode is brought to you by Acme.",
+                    "Try it.",
+                    "Visit acme.com.",
+                    "Thanks for listening.",
+                    "Support us by rating the show.",
+                ],
+                [[0, 9]],
+            ),
+            (
+                [
+                    "Sponsored by Acme.",
+                    "Use code OAK.",
+                    "Join our club for $5.",
+                    "Ad-free listening.",
+                    "Listener survey.",
+                ],
+                [[0, 12]],
+            ),
+            (
+                [
+                    "Our sponsor today is Acme.",
+                    "Visit acme.com.",
+                    "Back to the show.",
+                    "Support us.",
+                ],
+                [[0, 6]],
+            ),
+            (["I heard about Acme.", "Check out acme.com.", "Support us."], []),
+            (
+                [
+                    "You can get one at shop.com.",
+                    "Details.",
+                    "More details.",
+                    "Check out shop.com.",
+                    "Our Patreon news.",
+                ],
+                [[0, 12]],
+            ),
+            (
+                [
+                    "You can get one at shop.com.",
+                    "Details.",
+                    "More details.",
+                    "Check out other.com.",
+                    "Our Patreon news.",
+                ],
+                [],
+            ),
+        ],
+    )
+    def test_appeal_after_read(
+        self, artifact: Path, lines: list[str], expected: list[list[float]]
+    ) -> None:
+        """Require separate sponsor evidence before splitting off a membership appeal."""
+        assert self._plan(artifact, lines) == expected
+
+    @pytest.mark.parametrize(
+        "tail,end",
+        [
+            (["The offer code is PINE.", "Hurry!", "25% off.", "Shop.com.", "Let's chat."], 18),
+            (
+                [
+                    "These statements have not been evaluated by the FDA.",
+                    "This product is not intended to treat disease.",
+                    "Back to our show.",
+                ],
+                12,
+            ),
+            (["Use code OAK.", "Offer expires Friday.", "Terms and conditions apply."], 15),
+            (["Thanks to Shop for sponsoring our show.", "My thoughts."], 9),
+            (["Shop.com is overrated.", "Use code OAK."], 6),
+            (["Visit different.com.", "Terms apply."], 6),
+            (["Terms apply. Back to our show."], 6),
+            (["I tried their product.", "Use code OAK."], 6),
+            (["Use code OAK.", "Listener survey."], 9),
+            (["Hurry!", "Our next guest."], 6),
+            (["One more time.", "S-H-O-P.com."], 12),
+        ],
+    )
+    def test_after_repeated_url(self, artifact: Path, tail: list[str], end: float) -> None:
+        """Follow only contiguous closing copy and preserve the first uncertain line."""
+        assert self._plan(artifact, ["Visit shop.com.", "Shop.com."] + tail) == [[0, end]]
+
+    @staticmethod
+    def _plan(artifact: Path, lines: list[str]) -> list[list[float]]:
+        data = json.loads(artifact.read_bytes())
+        data["segments"] = [
+            {
+                "index": i,
+                "start": i * 3,
+                "end": (i + 1) * 3,
+                "text": t,
+            }
+            for i, t in enumerate(lines)
+        ]
+        data["duration"] = len(lines) * 3
+        artifact.write_text(json.dumps(data))
+        response = reply(json.dumps({"ads": [{"first": 0, "last": len(lines) - 1}]}))
+        with patch("httpx.post", return_value=response) as post:
+            result = shadow.compare(artifact, artifact.parent / "out")
+        post.assert_called_once()
+        assert result["shadow"] == [[0, len(lines) * 3]]
+        return result["conservative"]
