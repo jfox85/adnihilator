@@ -1,6 +1,7 @@
 """Transcription module using faster-whisper."""
 
 import gc
+import traceback
 from pathlib import Path
 
 from .models import TranscriptSegment, WordTimestamp
@@ -265,10 +266,13 @@ def transcribe_audio_parakeet(
 
         return segments
 
-    except TranscriptionError:
-        raise
     except Exception as e:
-        raise TranscriptionError(f"Parakeet transcription failed: {e}")
+        # Unwound backend frames can keep the model alive via self until
+        # after clear_cache(). Drop their locals while preserving the stack.
+        traceback.clear_frames(e.__traceback__)
+        if isinstance(e, TranscriptionError):
+            raise
+        raise TranscriptionError(f"Parakeet transcription failed: {e}") from e
     finally:
         # MLX keeps freed Metal buffers in its cache, and the long-running
         # worker never returns that memory to the OS. Clearing after each

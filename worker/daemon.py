@@ -32,6 +32,7 @@ from adnihilator.two_pass import two_pass_detect
 from adnihilator.transcript_document import TranscriptDocument
 
 from .client import WorkerClient, EpisodeJob
+from .memory import job_memory
 from .r2 import R2Client
 from .transcripts import stage, flush
 from .recovery import download_audio as download_recovery_audio, fetch_external as fetch_recovery_external, renew_lease
@@ -2803,7 +2804,8 @@ range. If you cannot find any clear ad copy, return an empty list."""
                 return False
             self._audio_since_recovery = 0
             try:
-                self.process_transcript_job(data)
+                with job_memory("transcript", data["id"]):
+                    self.process_transcript_job(data)
             except Exception:
                 try:
                     self.api_client.fail_transcript(data["id"], data["claim_id"])
@@ -2813,7 +2815,8 @@ range. If you cannot find any clear ad copy, return an empty list."""
 
         self._audio_since_recovery = getattr(self, "_audio_since_recovery", 0) + 1
         try:
-            self.process_job(job)
+            with job_memory("audio", job.id):
+                self.process_job(job)
             return True
         except Exception as e:
             config = getattr(self, "config", None)
