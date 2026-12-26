@@ -2694,6 +2694,16 @@ range. If you cannot find any clear ad copy, return an empty list."""
 
             self.api_client.complete(**completion_kwargs)
 
+            # The shadow reviewer only gets a path to an already published result.
+            if detection_result_path and segments and os.getenv("ADNIHILATOR_SHADOW_MODE"):
+                try:
+                    from .shadow import schedule, selected
+
+                    if selected(model_info, job.podcast_id):
+                        schedule(Path(detection_result_path), completion_kwargs.get("llm_cost_usd"))
+                except Exception:
+                    print("Shadow review unavailable")
+
             print(f"  Done! Removed {stats['time_removed']:.0f}s of ads")
 
     def _resolve_with_google_dns(self, hostname: str) -> str | None:

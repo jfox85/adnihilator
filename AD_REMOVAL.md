@@ -340,3 +340,66 @@ outside labeled ads. Labels and original transcripts stay local.
 ```bash
 PYTHONPATH=. python scripts/score_reviewed_cuts.py data/artifacts --cases "$LABELS" --refine
 ```
+
+## Full-transcript shadow review
+
+The experiment is off by default. It starts after successful publication and
+has no path to splice, upload, update the episode or change production cost
+accounting. It independently proposes inclusive transcript line ranges for
+each ad. The worker maps these to time with the normal splice planner. No
+baseline cuts, labels, audio URL, episode metadata or audio are in the prompt.
+
+Enabling it sends the entire transcript text through the local CLIProxyAPI
+chat endpoint at `http://127.0.0.1:8317/v1` to the selected Claude provider.
+Verify the local subscription route before enabling. Set the following in the
+worker environment, outside the repository.
+
+| Variable | Behavior |
+|---|---|
+| `CLIPROXYAPI_API_KEY` | Required local proxy credential. No direct provider fallback. |
+| `ADNIHILATOR_SHADOW_MODEL` | Defaults to `claude-sonnet-5-6`. An account-specific proxy prefix such as `route/claude-sonnet-5-6` selects a particular route. |
+| `ADNIHILATOR_SHADOW_MODE` | Use `all` for a broad sample or `flagged` for selective review. Unset to disable. |
+| `ADNIHILATOR_SHADOW_PODCASTS` | Comma-separated podcast IDs to include in flagged mode. |
+
+Flagged mode also selects reviewer confidence below 0.80, held keyword cuts,
+missing sponsors, anomalies and long spans. Missing confidence alone is
+inconclusive. Selection is experimental. Measure a broader sample before
+drawing conclusions about all episodes from flagged jobs.
+
+The daemon needs saved artifacts and a Parakeet or Whisper transcript. One
+background thread may run at a time. Busy, interrupted, external, missing and
+oversized inputs can leave gaps. Requests have a 240-second read timeout
+and a 900,000-byte transcript limit. There is no truncation or automatic retry.
+A one-shot worker may exit before the review completes. Use the CLI for replay.
+
+### Comparing decisions and cost
+
+Look in `data/shadow/<podcast-id>/` next to the default artifacts directory.
+The private JSON files contain the two proposed timelines, model ordinals,
+latency, usage if reported and the worker's baseline model cost if available.
+There is no transcript or free-form response in the comparison. The filename
+includes a hash of the artifact, prompt and model route. Keep the route
+setting identical when reading the cache. Invalid completions retain their
+usage but are excluded from accuracy scores.
+
+Use the same private labels as the cut scorer. Each case needs an artifact
+path, segment checksum, and inclusive zero-based `remove` and `keep` ranges.
+Run from the repo root. The first command scores cached decisions only.
+The second sends any missing transcripts to the proxy. Add `--replay-v2`
+to compare older version 1 artifacts with current boundary refinement.
+
+```bash
+python -m scripts.compare_shadow data/artifacts --cases "$LABELS"
+python -m scripts.compare_shadow data/artifacts --cases "$LABELS" --run
+```
+
+The final JSON line summarizes time-weighted precision and recall, lost show
+seconds, unclassified seconds, usage and failures. Inspect the per-episode
+`shadow_only` and `baseline_only` intervals before adding labels. Conflicting
+timestamps count toward neither class. Missing costs are excluded, and sample
+counts indicate coverage. Results include cached usage from the original runs.
+
+`list_usd` estimates uncached API value using $2 per million input tokens
+and $10 per million output tokens for [Sonnet 5.6](https://www.anthropic.com/claude/sonnet).
+It does not measure a subscription charge or remaining quota. Shadow usage
+is incremental because the ordinary detector still runs.

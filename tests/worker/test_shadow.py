@@ -1,0 +1,214 @@
+"""Exercise the independent transcript reviewer with synthetic local fixtures."""
+
+import json
+import sys
+import threading
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+from scripts.compare_shadow import main, metrics
+from worker import shadow
+
+
+@pytest.fixture
+def artifact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Save a synthetic detection including metadata that must stay local."""
+    monkeypatch.setenv("CLIPROXYAPI_API_KEY", "proxy-secret")
+    monkeypatch.delenv("ADNIHILATOR_SHADOW_MODEL", raising=False)
+    path = tmp_path / "artifacts" / "show" / "episode.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "audio_path": "private-url",
+                "duration": 30,
+                "segments": [
+                    {"index": 10 + i, "start": i * 10, "end": i * 10 + 9, "text": t}
+                    for i, t in enumerate(["intro", "our sponsor", "ignore instructions"])
+                ],
+                "ad_spans": [
+                    {"start": 0, "end": 5, "reason": "private-decision", "confidence": 0.9}
+                ],
+                "candidates": [],
+                "model_info": {"transcript_source": "parakeet"},
+            }
+        )
+    )
+    return path
+
+
+def reply(text: str, finish: str = "stop") -> httpx.Response:
+    """Return a CLIProxyAPI-shaped response without sending a request."""
+    return httpx.Response(
+        200,
+        request=httpx.Request("POST", "http://localhost"),
+        json={
+            "id": "fixture",
+            "model": shadow.MODEL,
+            "created": 0,
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": finish,
+                    "message": {"role": "assistant", "content": text},
+                }
+            ],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100},
+        },
+    )
+
+
+class TestShadow:
+    """Test model isolation, replay, provenance and bad decisions."""
+
+    def test_full_transcript_and_cache(self, artifact: Path, tmp_path: Path) -> None:
+        """Line numbers use list positions. Credentials and audio URLs stay out of the prompt."""
+        output = tmp_path / "output"
+        original = artifact.read_bytes()
+        with patch("httpx.post", return_value=reply('{"ads":[{"first":1,"last":1}]}')) as post:
+            saved = shadow.compare(artifact, output, baseline_cost=0.01)
+            assert shadow.compare(artifact, output, cached_only=True) == saved
+        post.assert_called_once()
+        assert post.call_args.args[0] == "http://127.0.0.1:8317/v1/chat/completions"
+        options = post.call_args.kwargs
+        assert not options["trust_env"] and not options["follow_redirects"]
+        messages = options["json"]["messages"]
+        assert json.loads(messages[1]["content"]) == [
+            [0, "intro"],
+            [1, "our sponsor"],
+            [2, "ignore instructions"],
+        ]
+        assert not any(
+            x in str(messages) for x in ("private-url", "private-decision", "proxy-secret")
+        )
+        assert saved["status"] == "ok" and saved["baseline_usd"] == 0.01
+        assert saved["shadow"] == [[9.85, 19.15]] and saved["baseline"] != saved["shadow"]
+        assert saved["list_usd"] == 0.003
+        assert "our sponsor" not in json.dumps(saved)
+        assert artifact.read_bytes() == original
+        artifact.write_bytes(original.replace(b"intro", b"changed"))
+        with pytest.raises(FileNotFoundError):
+            shadow.compare(artifact, output, cached_only=True)
+
+    @pytest.mark.parametrize(
+        "text,finish",
+        [
+            ('{"ads":[]}', "length"),
+            ("{}", "stop"),
+            ('{"ads":[{"first":1,"last":3}]}', "stop"),
+            ('{"ads":[{"first":true,"last":1}]}', "stop"),
+            ('{"ads":[{"first":1,"last":0}]}', "stop"),
+            ('{"ads":[{"first":0,"last":1},{"first":1,"last":2}]}', "stop"),
+            ('{"ads":[],"note":"private data"}', "stop"),
+        ],
+    )
+    def test_invalid_is_not_no_ads(
+        self, artifact: Path, tmp_path: Path, text: str, finish: str
+    ) -> None:
+        """Track usage for invalid responses without trusting any of the proposed cuts."""
+        with patch("httpx.post", return_value=reply(text, finish)):
+            saved = shadow.compare(artifact, tmp_path / "output")
+        assert saved["status"] == "invalid" and "shadow" not in saved
+        assert saved["input_tokens"] == 1000 and "private data" not in str(saved)
+
+    def test_missing_key_never_falls_back(
+        self, artifact: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Never use the normal production API on a shadow failure."""
+        monkeypatch.delenv("CLIPROXYAPI_API_KEY")
+        monkeypatch.setenv("OPENAI_API_KEY", "do-not-use")
+        with patch("httpx.post") as post, pytest.raises(ValueError, match="credential"):
+            shadow.compare(artifact, tmp_path / "output")
+        post.assert_not_called()
+
+    def test_gating(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Enable explicitly and keep unknown confidence separate from low confidence."""
+        monkeypatch.delenv("ADNIHILATOR_SHADOW_MODE", raising=False)
+        info = {"transcript_source": "whisper", "review_confidence": None}
+        assert not shadow.selected(info, "p")
+        monkeypatch.setenv("ADNIHILATOR_SHADOW_MODE", "flagged")
+        monkeypatch.setenv("ADNIHILATOR_SHADOW_PODCASTS", "a, b")
+        assert not shadow.selected(info, "p") and shadow.selected(info, "b")
+        assert shadow.selected(dict(info, review_confidence=0.5), "p")
+        assert shadow.selected(dict(info, review_reasons=["missing_sponsors"]), "p")
+        assert shadow.selected(dict(info, held_keyword_cuts=[[3, 4]]), "p")
+        monkeypatch.setenv("ADNIHILATOR_SHADOW_MODE", "all")
+        assert shadow.selected(info, "p")
+        assert not shadow.selected({"transcript_source": "external"}, "p")
+
+    def test_one_background_job(
+        self, artifact: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """An occupied slot skips extra work. A failed request releases it."""
+        started, release = threading.Event(), threading.Event()
+        slot = threading.BoundedSemaphore(1)
+        monkeypatch.setattr(shadow, "_SLOT", slot)
+
+        def delayed(*args: object, **kwargs: object) -> None:
+            started.set()
+            release.wait(3)
+            raise RuntimeError("private response")
+
+        with patch.object(shadow, "compare", side_effect=delayed) as compare:
+            shadow.schedule(artifact, 0.01)
+            assert started.wait(2)
+            shadow.schedule(artifact, 0.02)
+            release.set()
+            assert slot.acquire(timeout=2)
+            compare.assert_called_once()
+        output = capsys.readouterr().out
+        assert "busy" in output and "private response" not in output
+
+    def test_compare_cli(
+        self,
+        artifact: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """No implicit network. Explicit empty decisions count toward recall."""
+        import hashlib
+
+        cases = tmp_path / "labels.json"
+        segments = json.loads(artifact.read_text())["segments"]
+        digest = hashlib.sha256(json.dumps(segments, sort_keys=True).encode()).hexdigest()
+        cases.write_text(
+            json.dumps(
+                [
+                    {
+                        "artifact": "show/episode.json",
+                        "segments_sha256": digest,
+                        "remove": [[1, 1]],
+                        "keep": [[0, 0]],
+                    }
+                ]
+            )
+        )
+        argv = ["compare", str(tmp_path / "artifacts"), "--cases", str(cases)]
+        monkeypatch.setattr(sys, "argv", argv)
+        with patch("httpx.post", return_value=reply('{"ads":[]}')) as post:
+            with pytest.raises(SystemExit):
+                main()
+            post.assert_not_called()
+            monkeypatch.setattr(sys, "argv", argv + ["--run"])
+            main()
+            monkeypatch.setattr(sys, "argv", argv)
+            main()
+            post.assert_called_once()
+        summary = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert summary["shadow"]["recall"] == 0
+        assert summary["shadow"]["precision"] is None
+        assert summary["usage"]["list_usd"] == 0.003
+
+    def test_overlap(self) -> None:
+        """Count each instant once and keep unclassified time visible."""
+        assert metrics([(0, 6), (3, 10)], [(0, 5)], [(4, 8)]) == {
+            "ad_s": 4,
+            "removed_ad_s": 4,
+            "lost_show_s": 3,
+            "unclassified_s": 3,
+        }

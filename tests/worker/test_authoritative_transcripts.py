@@ -398,3 +398,36 @@ class TestRefinement:
         assert "unknown_sponsors" in info["review_reasons"]
         assert info["held_keyword_cuts"] == [[20, 45]]
         assert splice.call_args.args[2] == []
+
+
+class TestShadowIsolation:
+    """The model experiment is downstream of the final production write."""
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_publication_is_final(
+        self, worker: WorkerDaemon, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        enabled: bool,
+    ) -> None:
+        """Shadow scheduling failures cannot fail or change a successful audio job."""
+        worker.artifacts_dir = tmp_path / "artifacts"
+        monkeypatch.setenv("ADNIHILATOR_SHADOW_MODE", "all" if enabled else "")
+        with (
+            openai_response('{"ads":[]}') as sdk,
+            patch("openai.OpenAI", return_value=sdk),
+            pipeline(worker, "whisper", transcript()) as splice,
+            patch("worker.shadow.schedule") as schedule,
+        ):
+            published = []
+
+            def failed(path: Path, baseline_cost: float | None) -> None:
+                published.append((worker.api_client.complete.call_count, path.is_file()))
+                raise RuntimeError("synthetic scheduling failure")
+
+            schedule.side_effect = failed
+            worker.process_job(job())
+        assert schedule.call_count == int(enabled)
+        assert published == ([(1, True)] if enabled else [])
+        worker.api_client.complete.assert_called_once()
+        worker.api_client.fail.assert_not_called()
+        assert worker.api_client.complete.call_args.kwargs["ads_removed"] == 0
+        splice.assert_called_once()
