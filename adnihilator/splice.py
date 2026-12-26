@@ -12,6 +12,7 @@ from .redaction import redact_secrets
 
 
 DEFAULT_MIN_CONFIDENCE = 0.35
+FINAL_REVIEW_SOURCE = "sonnet_conservative_final"
 
 
 class SpliceError(Exception):
@@ -33,7 +34,9 @@ def plan_cuts(
     spans_to_remove = [s for s in ad_spans if s.confidence >= min_confidence]
     if segments:
         spans_to_remove = [
-            _snap_span_to_transcript(s, segments, duration)
+            # Final review intervals already include snapping followed by
+            # protective trims. Re-padding would cut into preserved speech.
+            s if s.sources == [FINAL_REVIEW_SOURCE] else _snap_span_to_transcript(s, segments, duration)
             for s in spans_to_remove
         ]
     return spans_to_remove

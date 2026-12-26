@@ -2582,6 +2582,20 @@ range. If you cannot find any clear ad copy, return an empty list."""
                     f"{before_total:.0f}s->{after_total:.0f}s"
                 )
 
+            review_info = None
+            if (
+                os.getenv("ADNIHILATOR_PRODUCTION_REVIEW") == "sonnet"
+                and transcript_source in {"parakeet", "whisper"}
+                and segments
+                and detection_source != "timestamps"
+            ):
+                from .production_review import select_cuts
+
+                ad_spans, review_info = select_cuts(
+                    segments, duration, ad_spans,
+                    review_vetoes if detection_source == "parallel" else [],
+                )
+
             # Transcript upload/index failures cannot invalidate successful ad-free audio.
             self._persist_transcript(job, segments, transcript_source, duration, ad_spans)
 
@@ -2606,6 +2620,8 @@ range. If you cannot find any clear ad copy, return an empty list."""
                     model_info["review_confidence"] = review_confidence
                     model_info["held_keyword_cuts"] = held_cuts
                     model_info["review_vetoes"] = [[s.start, s.end] for s in review_vetoes]
+                if review_info is not None:
+                    model_info["production_review"] = review_info
                 # Store raw Gemini candidates for debugging (before validation)
                 if raw_gemini_candidates:
                     model_info["gemini_candidates_raw"] = raw_gemini_candidates
@@ -2665,7 +2681,10 @@ range. If you cannot find any clear ad copy, return an empty list."""
                 "duration": stats["new_duration"],
                 "ads_removed": stats["time_removed"],
                 "detection_result_path": detection_result_path,
-                "detection_source": detection_source,
+                "detection_source": (
+                    "sonnet" if review_info and review_info["status"] == "applied"
+                    else detection_source
+                ),
                 "processed_audio_size": local_size,
             }
             if stats.get("keep_segments") is not None:
@@ -2695,7 +2714,10 @@ range. If you cannot find any clear ad copy, return an empty list."""
             self.api_client.complete(**completion_kwargs)
 
             # The shadow reviewer only gets a path to an already published result.
-            if detection_result_path and segments and os.getenv("ADNIHILATOR_SHADOW_MODE"):
+            if (
+                review_info is None and detection_result_path and segments
+                and os.getenv("ADNIHILATOR_SHADOW_MODE")
+            ):
                 try:
                     from .shadow import schedule, selected
 
