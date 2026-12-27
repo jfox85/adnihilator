@@ -388,7 +388,7 @@ the same model response and applies existing cut refinement. As in normal
 refinement, reviewer vetoes constrain extensions and joins. They do not
 automatically reject an overlapping model proposal.
 
-Protection version 9 applies English cues for mixed opening lines, returns to
+Protection version 10 applies English cues for mixed opening lines, returns to
 the show and repeated sponsor URLs. In membership and listener appeals it
 normally cuts clusters near an explicit price, trial, coupon or ad-free
 offer. Cuts under five seconds are dropped.
@@ -532,6 +532,20 @@ corroborate each other. It checks short partner directory pitches separately
 so host thanks can stay in the episode. The original review vetoes constrain
 these additions.
 
+Version 10 checks original Sonnet proposals for membership pitches that the
+first boundary pass split or discarded. It requires corroborating sales cues
+and checks timing, topic changes and vetoes. A funding disclosure or preview
+can remain between separate signup and benefits cuts. A standalone host
+referral with an explicit link and an adjacent discount can be removed
+without extending the cut into the surrounding financial advice.
+
+The targeted prompt asks Sonnet to compare speech-to-text sound-alikes with
+the product, offer and spelled URL. The local checks recognize spaced initials
+and spoken forms such as Built for Bilt and Element for LMNT. A credited
+application or free sample pitch needs a repeated match and destination when
+other sales cues are absent. A pause of up to four seconds is allowed between
+a .com address and a policy issuer disclaimer.
+
 The coverage check records covered, partial, missing, mention_only or not_found
 for each listed sponsor in model_info.production_review.sponsor_coverage.
 These are transcript matches, not proof that all ads aired or were removed.
@@ -564,7 +578,7 @@ validation errors, or an unsafe timeline. No cut can exceed 600 seconds and
 the total cannot exceed a third of the recording. A valid empty plan keeps
 the whole recording. Successful review replaces the baseline plan, including
 where the two disagree. The same refinement and veto semantics apply as in
-shadow protection version 9. Already protected intervals bypass further snapping.
+shadow protection version 10. Already protected intervals bypass further snapping.
 
 The worker reports `sonnet` as the completion source on success. The local
 detection artifact contains the chosen spans, original detector name and a
