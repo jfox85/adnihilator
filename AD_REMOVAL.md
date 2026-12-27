@@ -388,7 +388,7 @@ the same model response and applies existing cut refinement. As in normal
 refinement, reviewer vetoes constrain extensions and joins. They do not
 automatically reject an overlapping model proposal.
 
-Protection version 10 applies English cues for mixed opening lines, returns to
+Protection version 11 applies English cues for mixed opening lines, returns to
 the show and repeated sponsor URLs. In membership and listener appeals it
 normally cuts clusters near an explicit price, trial, coupon or ad-free
 offer. Cuts under five seconds are dropped.
@@ -546,6 +546,14 @@ application or free sample pitch needs a repeated match and destination when
 other sales cues are absent. A pause of up to four seconds is allowed between
 a .com address and a policy issuer disclaimer.
 
+Version 11 recognizes a Fora advisor read with an investor disclosure only
+when the sponsor credit, investment and closing signup URL agree. It accepts
+the spoken variant Forra. Club TWiT pitches can include a mistranscribed
+club name or a list of programming benefits when the signup address confirms
+the club. A short Patreon call can end before the host's donation caveat.
+Repeated sponsor URLs can also confirm a matching promo code or a two-line
+banking disclaimer without a follow-up request.
+
 The coverage check records covered, partial, missing, mention_only or not_found
 for each listed sponsor in model_info.production_review.sponsor_coverage.
 These are transcript matches, not proof that all ads aired or were removed.
@@ -578,7 +586,7 @@ validation errors, or an unsafe timeline. No cut can exceed 600 seconds and
 the total cannot exceed a third of the recording. A valid empty plan keeps
 the whole recording. Successful review replaces the baseline plan, including
 where the two disagree. The same refinement and veto semantics apply as in
-shadow protection version 10. Already protected intervals bypass further snapping.
+shadow protection version 11. Already protected intervals bypass further snapping.
 
 The worker reports `sonnet` as the completion source on success. The local
 detection artifact contains the chosen spans, original detector name and a

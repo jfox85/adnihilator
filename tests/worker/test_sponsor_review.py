@@ -346,3 +346,101 @@ def test_recorded_membership_pre_roll() -> None:
     assert _house_reads(rows, vetoes) == [(0, 40)]
     rows[-1].text = "Use promo code SPRING."
     assert not _house_reads(rows, vetoes)
+
+
+def test_fora_investor_read() -> None:
+    """The investment must match both the opening credit and the final offer."""
+    offers = sponsor_review.hints([Sponsor(name="Fora")])
+    rows = [
+        "This episode is brought to you by Forra.",
+        "Full disclosure, I'm also an investor in Forra.",
+        "Become a Fora advisor today at foratravel.com slash listeners.",
+        "That's F-O-R-A-Travel.com slash listeners.",
+        "Thank you for being here today.",
+    ]
+    ranges = [{"first": 0, "last": 4}]
+    assert sponsor_review.initial_plan(_result(rows), offers, ranges, []) == [[0, 32]]
+    for index, text in [
+        (0, "I've been reading about Fora."),
+        (1, "Full disclosure, I'm an investor in a competitor."),
+        (1, "Full disclosure, I'm an investor in Fora. Back to the show."),
+        (2, "I became a Fora advisor last year."),
+        (3, "Here is what I learned."),
+    ]:
+        changed = rows.copy()
+        changed[index] = text
+        assert sponsor_review.initial_plan(_result(changed), offers, ranges, []) == []
+    result = _result(rows)
+    result.model_info["review_vetoes"] = [[10, 11]]
+    assert sponsor_review.initial_plan(result, offers, ranges, []) == []
+
+
+def test_patreon_caveat() -> None:
+    """Exclude donation caveats and neutral platform mentions."""
+    from worker.shadow_protections import _promotion_cuts
+
+    pitch = "Visit patreon.com/slash show to get ad-free episodes and early access."
+    rows = [pitch, "Only donate if you can afford it."]
+    assert _promotion_cuts(_rows(rows)) == [(0, 8)]
+    assert not _promotion_cuts(_rows(["Don't " + pitch]))
+    assert not _promotion_cuts(
+        _rows(["We compared Patreon.com/show and other platforms."])
+    )
+
+
+def test_club_signup_confirmation() -> None:
+    """Similar sounds need an actual club address and benefits."""
+    from worker.shadow_protections import _promotion_cuts
+
+    rows = [
+        "Join Club Twitch.",
+        "You get ad free versions and access to our Discord.",
+        "Find out more at twit.tv slash clubtwit.",
+    ]
+    assert _promotion_cuts(_rows(rows)) == [(0, 24)]
+    rows[-1] = "Find out more on Twitch."
+    assert not _promotion_cuts(_rows(rows))
+
+
+def test_club_programming() -> None:
+    """A repeated signup link must not bridge discussion of unrelated news."""
+    from worker.shadow_protections import _promotion_cuts
+
+    rows = [
+        "For ad-free shows join our club at twit.tv/slash club twit.",
+        "Check out our special feeds.",
+        "We have a feed that covers our club shows.",
+        "You get access to our Discord.",
+        "Join the club at twit.tv slash club twit.",
+        "We would love to have you.",
+    ]
+    assert _promotion_cuts(_rows(rows)) == [(0, 48)]
+    rows[2] = "The company announced a new product yesterday."
+    assert not _promotion_cuts(_rows(rows))
+
+
+def test_banking_disclaimer() -> None:
+    """Require both legal lines and the preceding advertiser's domain."""
+    from worker.shadow_protections import _after_url
+
+    rows = _rows(
+        [
+            "Again, mercury.com.",
+            "Mercury is a fintech company, not an FDIC insured bank.",
+            "Banking services provided through Example Bank, member FDIC.",
+            "I use another bank.",
+        ]
+    )
+    assert _after_url(rows, 0, {"mercury.com"}) == 24
+    assert _after_url(rows, 0, {"different.com"}) == 8
+    assert _after_url(rows[:2], 0, {"mercury.com"}) == 8
+
+
+def test_code_matches_destination() -> None:
+    """Allow inconsistent spaces only when the advertised code agrees."""
+    from worker.shadow_protections import _after_url
+
+    rows = _rows(["Again, example.com slash myshow.", "The code is My Show."])
+    assert _after_url(rows, 0, {"example.com"}) == 16
+    rows[-1].text = "The code is another show."
+    assert _after_url(rows, 0, {"example.com"}) == 8

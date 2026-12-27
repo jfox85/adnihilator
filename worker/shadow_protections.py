@@ -7,7 +7,7 @@ from adnihilator.cut_refinement import refine_cuts
 from adnihilator.models import AdSpan, DetectionResult, TranscriptSegment
 from adnihilator.splice import plan_cuts
 
-VERSION = 10
+VERSION = 11
 Plan = list[tuple[float, float]]
 HOUSE = re.compile(
     r"\b(?:club|our members|patreon|ad.free versions?|listener survey|support us|"
@@ -173,6 +173,44 @@ def _after_url(rows: list[TranscriptSegment], index: int, domains: set[str]) -> 
             or SURVEY.search(text)
         ):
             break
+        # A spaced-out promo code must match the path just spoken.
+        code = re.fullmatch(r"the code is ([\w -]{3,40})[.!]?", text, re.IGNORECASE)
+        if code and i == index + 1:
+            path = re.search(
+                rf"{SLASH}([\w -]+)[.!]?$", rows[index].text, re.IGNORECASE
+            )
+            if path and path[1].lower().replace(" ", "") == code[1].lower().replace(
+                " ", ""
+            ):
+                return line.end
+        if text.lower() in {"now's the time.", "now’s the time."} and i + 2 < len(rows):
+            reminder, repeat = rows[i + 1 : i + 3]
+            if (
+                reminder.text.lower() in {"don't put it off.", "don’t put it off."}
+                and reminder.start - line.end <= 1
+                and repeat.start - reminder.end <= 1
+                and repeat.end - line.start <= 10
+                and rows[index].text.lower().endswith(repeat.text.lower())
+                and domains & _domains(repeat.text)
+            ):
+                return repeat.end
+        bank = re.fullmatch(
+            r"([\w-]+) is a fintech company, not an FDIC[ -]insured bank[.!]?",
+            text,
+            re.IGNORECASE,
+        )
+        if bank and f"{bank[1].lower()}.com" in domains and i + 1 < len(rows):
+            tail = rows[i + 1]
+            if (
+                tail.start - line.end <= 1
+                and tail.end - line.end <= 12
+                and re.fullmatch(
+                    r"banking services provided (?:by|through) [\w ,.&-]+, members? FDIC[.!]?",
+                    tail.text,
+                    re.IGNORECASE,
+                )
+            ):
+                return tail.end
         if re.fullmatch(r"link is in the description[.!]?", text, re.IGNORECASE):
             return line.end
         tagline = re.fullmatch(r"meet your match on (\w+)[.!]?", text, re.IGNORECASE)
@@ -1387,17 +1425,27 @@ def _promotion_cuts(rows: list[TranscriptSegment]) -> Plan:
         return reads
 
     whole = [(_speech_start(rows[0]), rows[-1].end)]
-    if "join club twit" in first and len(rows) <= 16:
+    if (
+        len(rows) <= 2
+        and re.search(rf"\bpatreon\.com{SLASH}", first)
+        and rows[0].end - rows[0].start <= 15
+        and re.search(r"\b(?:get|access) ad.free episodes", first)
+        and "early access" in first
+        and re.search(r"\b(?:shout out|support us|join us|visit|go to)\b", first)
+        and "?" not in first
+        and not re.search(r"\b(?:not|never|don[’']t)\b", first)
+    ):
+        return [(_speech_start(rows[0]), rows[0].end)]
+    club = re.compile(rf"\btwit\.tv{SLASH}club ?twit[.!]?$")
+    if len(rows) <= 16 and re.search(r"\bjoin club twit(?:ch)?\b", first):
         return (
             whole
             if (
                 "access" in text
                 and (re.search(r"add?[ -]free", text) or "dollars a month" in text)
-                and any(
-                    re.search(r"twit\.tv slash club ?twit[.!]?$", t) for t in lines[-2:]
-                )
+                and any(club.search(t) for t in lines[-2:])
                 and (
-                    re.search(r"twit\.tv slash club ?twit[.!]?$", last)
+                    club.search(last)
                     or last
                     in {
                         "and thank you so much.",
@@ -1407,7 +1455,7 @@ def _promotion_cuts(rows: list[TranscriptSegment]) -> Plan:
                 and all(
                     _benefit_line(line)
                     or re.search(
-                        r"add free versions|club|member|support|access|special content|price of|our shows|makes a difference|"
+                        r"add?[ -]free versions|club|member|support|access|special content|price of|our shows|makes a difference|"
                         r"operating costs|huge portion|we can do more|important these days|thank you|love to have you",
                         line,
                     )
@@ -1416,6 +1464,34 @@ def _promotion_cuts(rows: list[TranscriptSegment]) -> Plan:
             )
             else []
         )
+    # A longer benefits list can include examples of the programming.
+    # Require the same signup destination at both ends, not just a club mention.
+    if (
+        4 <= len(rows) <= 16
+        and club.search(first)
+        and "join our club" in first
+        and "ad-free" in first
+        and last in {"we would love to have you.", "we'd love to have you."}
+        and club.search(lines[-2])
+        and "join the club" in lines[-2]
+        and "discord" in text
+        and "?" not in text
+    ):
+        for i, line in enumerate(lines[1:-2], 1):
+            if _benefit_line(line) or re.search(
+                r"special feeds|a feed that|other shows|access to our discord|"
+                r"loads of other stuff|if all of that is not enough",
+                line,
+            ):
+                continue
+            if (
+                "club shows" in lines[i - 1]
+                and "documentary" in line
+                and rows[i].end - rows[i].start <= 12
+            ):
+                continue
+            return []
+        return whole
     if (
         len(rows) <= 2
         and "support us at" in first

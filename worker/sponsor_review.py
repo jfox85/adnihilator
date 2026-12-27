@@ -9,6 +9,7 @@ from adnihilator.models import DetectionResult, Sponsor, TranscriptSegment
 from .shadow_protections import RETURN, SPONSOR, _speech_start, _union
 
 ALIASES = {
+    "fora": ["forra", "fora travel"],
     "vuori": ["viori", "viore"],
     "storyworth": ["story worth"],
     "thingsbook": ["things book"],
@@ -169,6 +170,48 @@ def focused_rows(
     )
 
 
+_INVESTOR = re.compile(
+    r"\bfull disclosure,? i(?:['’]m| am) (?:also )?an investor in (?=forr?a\b)",
+    re.IGNORECASE,
+)
+
+
+def _advisor_read(rows: list[TranscriptSegment], match: re.Pattern[str]) -> bool:
+    """Require the credited brand, investment and signup pitch to agree."""
+    credit = SPONSOR.match(rows[0].text)
+    if not credit or not match.search(rows[0].text, credit.end()):
+        return False
+    if any(
+        re.search(
+            r"\b(?:our guest|back to|not sponsored|next question|let['’]s talk)\b|\?",
+            r.text,
+            re.IGNORECASE,
+        )
+        for r in rows
+    ):
+        return False
+    for i, row in enumerate(rows[1:-1], 1):
+        disclosure = _INVESTOR.search(row.text)
+        if not disclosure or not match.match(row.text, disclosure.end()):
+            continue
+        # A personal investment is not itself evidence of sponsorship.
+        return any(
+            re.search(
+                r"\bbecome a forr?a advi[sz]or today at foratravel\.com(?: slash |/)",
+                r.text,
+                re.IGNORECASE,
+            )
+            for r in rows[max(i + 1, len(rows) - 3) :]
+        ) and bool(
+            re.search(
+                r"\b(?:forr?a ?travel|f-o-r-a-travel)\.com(?: slash |/)[\w-]+(?: [\w-]+){0,3}[.!]?$",
+                rows[-1].text,
+                re.IGNORECASE,
+            )
+        )
+    return False
+
+
 def restore_reads(
     result: DetectionResult,
     offers: list[dict],
@@ -201,7 +244,7 @@ def restore_reads(
             continue
         text = " ".join(r.text for r in rows)
         if (
-            STOP.search(text)
+            STOP.search(_INVESTOR.sub("", text, count=1))
             or RETURN.search(text)
             or any(SPONSOR.match(r.text) for r in rows[1:])
         ):
@@ -217,14 +260,25 @@ def restore_reads(
             credit = intro and match.search(rows[0].text, intro.end())
             if intro and not credit:
                 continue
+            investor = bool(_INVESTOR.search(text))
+            if investor and (
+                offers[n]["name"].lower() != "fora" or not _advisor_read(rows, match)
+            ):
+                continue
             # Common-word homophones need a sales destination and product context.
-            if not SALES.search(text) and not (
-                credit
-                and len(mentions) >= 2
-                and re.search(
-                    r"\b(?:apply today at|get a free .{0,40}sample pack)\b", text, re.IGNORECASE
+            if (
+                not investor
+                and not SALES.search(text)
+                and not (
+                    credit
+                    and len(mentions) >= 2
+                    and re.search(
+                        r"\b(?:apply today at|get a free .{0,40}sample pack)\b",
+                        text,
+                        re.IGNORECASE,
+                    )
+                    and re.search(r"\b(?:slash|dot com)\b|\.com\b", text, re.IGNORECASE)
                 )
-                and re.search(r"\b(?:slash|dot com)\b|\.com\b", text, re.IGNORECASE)
             ):
                 continue
             # A brand in a referral URL plus an offer can confirm a read
@@ -297,7 +351,7 @@ def initial_plan(
     for entry in ranges:
         first, last = entry["first"], entry["last"]
         for j in range(first, last + 1):
-            if STOP.search(result.segments[j].text):
+            if STOP.search(_INVESTOR.sub("", result.segments[j].text, count=1)):
                 last = j - 1
                 break
         if last > first:
@@ -331,7 +385,9 @@ def _directory_reads(
                 re.IGNORECASE,
             )
             and re.match(
-                r"that (?:should|will) take \$\d+ off\b", rows[i + 1].text, re.IGNORECASE
+                r"that (?:should|will) take \$\d+ off\b",
+                rows[i + 1].text,
+                re.IGNORECASE,
             )
             and not any(
                 a < row.end and b > row.start
