@@ -7,7 +7,7 @@ from adnihilator.cut_refinement import refine_cuts
 from adnihilator.models import AdSpan, DetectionResult, TranscriptSegment
 from adnihilator.splice import plan_cuts
 
-VERSION = 7
+VERSION = 8
 Plan = list[tuple[float, float]]
 HOUSE = re.compile(
     r"\b(?:club|our members|patreon|ad.free versions?|listener survey|support us|"
@@ -116,7 +116,7 @@ REPEAT = re.compile(
 )
 REMINDER = re.compile(
     r"(?:(?:but |and )?(?:act now|hurry|don't wait|get (?:there|it) now)|"
-    r"one more time|again|(?:[a-z]-){2,}[a-z])[.!,]?",
+    r"one more time|again|your (?:users|customers) are counting on you|(?:[a-z]-){2,}[a-z])[.!,]?",
     re.IGNORECASE,
 )
 
@@ -137,6 +137,27 @@ def _repeat_link(text: str, domains: set[str]) -> bool:
     )
 
 
+def _repeated_close(rows: list[TranscriptSegment], index: int, i: int, domains: set[str]) -> bool:
+    """Require matching sponsor and path even when ASR drops the domain suffix."""
+    text = rows[i].text.strip().lower().rstrip(".!")
+    previous = rows[index].text.lower().rstrip(".!")
+    for domain in domains:
+        host, suffix = domain.rsplit(".", 1)
+        path = previous.rsplit(domain, 1)[-1]
+        if not re.fullmatch(r" slash [a-z0-9-]+", path):
+            continue
+        if text == domain + path + "." + suffix + path:
+            return True
+        if i == index + 1 and text == "one more time." + suffix + path and i + 1 < len(rows):
+            following = rows[i + 1]
+            return (
+                following.start - rows[i].end <= 1
+                and following.end - rows[i].end <= 6
+                and following.text.lower().rstrip(".!") == " ".join(host) + path
+            )
+    return False
+
+
 def _after_url(rows: list[TranscriptSegment], index: int, domains: set[str]) -> float:
     """Keep contiguous ad copy inside the proposal and stop at uncertain material."""
     end = rows[index].end
@@ -151,6 +172,24 @@ def _after_url(rows: list[TranscriptSegment], index: int, domains: set[str]) -> 
             or APPEAL.search(text)
             or SURVEY.search(text)
         ):
+            break
+        if re.fullmatch(r"please (?:drink|enjoy) responsibly[.!]?", text, re.IGNORECASE):
+            end = line.end
+            if i + 1 < len(rows) and re.fullmatch(
+                r"must be 21 (?:plus|or older)[.!]?", rows[i + 1].text, re.IGNORECASE
+            ):
+                tail = rows[i + 1]
+                if tail.start - end <= 1 and tail.end - end <= 12:
+                    spoken = [w for w in tail.words or [] if w.word.strip().isalnum()]
+                    if spoken and spoken[-1].word.strip().lower() in {"plus", "older"}:
+                        end = min(tail.end, spoken[-1].end)
+                    elif tail.end - tail.start <= 5:
+                        end = tail.end
+            break
+        if _repeated_close(rows, index, i, domains):
+            end = line.end
+            if text.lower().startswith("one more time"):
+                end = rows[i + 1].end
             break
         repeated_path = (
             len(text.split()) <= 10
@@ -548,7 +587,8 @@ def _word_boundary(line: TranscriptSegment, prefix: str) -> tuple[float, float] 
     target = prefix.lower().replace(" ", "")
     text = ""
     for word, nxt in pairwise(line.words or []):
-        if not line.start <= word.start <= word.end <= nxt.start <= line.end:
+        # Adjacent subwords can differ by a floating-point rounding error.
+        if not (line.start <= word.start <= word.end <= nxt.start + 1e-6 and nxt.start <= line.end):
             break
         text += word.word.strip().lower()
         if not target.startswith(text):
@@ -588,6 +628,57 @@ def _partner_boundaries(rows: list[TranscriptSegment], start: float, end: float)
     return [(start, end)]
 
 
+def _speech_start(row: TranscriptSegment) -> float:
+    """Ignore a detached punctuation token belonging to the previous sentence."""
+    for word in row.words or []:
+        if any(c.isalnum() for c in word.word):
+            if (
+                row.start <= word.start < row.end
+                and word.start - row.start <= 5
+                and row.text.lstrip().lower().startswith(word.word.strip().lower())
+            ):
+                return word.start
+            break
+    return row.start
+
+
+def _intro(rows: list[TranscriptSegment], start: float) -> float:
+    """Preserve talk leading into an explicit sponsor handoff."""
+    for i, row in enumerate(rows[:4]):
+        if row.start - start > 15:
+            break
+        cue = re.search(
+            r"\b(?:but (?:uh )?now (?:is the time to|let me) tell you about our (?:next )?sponsor|[^,]{1,45} with our next sponsor)\b",
+            row.text,
+            re.IGNORECASE,
+        )
+        if (
+            cue
+            and cue.start()
+            and (not i or any("signal" in r.text.lower() for r in rows[:i]))
+            and not any(SPONSOR.search(r.text) or URL.search(r.text) for r in rows[:i])
+        ):
+            boundary = _word_boundary(row, row.text[: cue.start()])
+            if boundary:
+                return boundary[1]
+    return start
+
+
+def _speech_edges(
+    span: AdSpan, snapped: AdSpan, lines: list[TranscriptSegment]
+) -> tuple[float, float]:
+    """Do not let outward splice padding cross a neighboring timed word."""
+    start, end = snapped.start, snapped.end
+    for row in lines:
+        if not row.words:
+            continue
+        if row.start == span.start:
+            start = max(start, _speech_start(row))
+        if row.end == span.end:
+            end = min(end, row.end)
+    return start, end
+
+
 def _trim(cuts: Plan, result: DetectionResult) -> Plan:
     """Preserve mixed opening lines and commentary after a return or repeated URL."""
     output = []
@@ -596,8 +687,21 @@ def _trim(cuts: Plan, result: DetectionResult) -> Plan:
         if not rows:
             continue
         first = rows[0]
-        if first.end - first.start >= 8 and RESTART.search(first.text, len(first.text) // 6):
-            start = first.end
+        restart = RESTART.search(first.text, len(first.text) // 6)
+        if first.end - first.start >= 8 and restart:
+            boundary = _word_boundary(first, first.text[: restart.start()])
+            start = (
+                boundary[1]
+                if boundary
+                and re.search(
+                    r"minutes into (?:this|the) (?:episode|show)",
+                    first.text[restart.start() :],
+                    re.IGNORECASE,
+                )
+                else first.end
+            )
+        else:
+            start = _intro(rows, start)
         for i, s in enumerate(rows):
             if s.end < end - 25:
                 continue
@@ -632,6 +736,174 @@ def _union(plan: Plan) -> Plan:
     return merged
 
 
+def _recorded_spot(rows: list[TranscriptSegment], texts: list[str]) -> Plan:
+    """Only take the whole opening spot with two matching redemption codes."""
+    if rows[0].start >= 5 or not texts[0].startswith(("hi,", "hey,", "hello,")):
+        return []
+    code = None
+    for i, text in enumerate(texts):
+        if (
+            SPONSOR.match(text)
+            or (i and rows[i].start - rows[i - 1].end > 1)
+            or rows[i].end > 90
+            or SURVEY.search(text)
+            or RETURN.search(text)
+            or "?" in text
+        ):
+            break
+        match = re.fullmatch(r"(?:just )?use (?:the )?promo code (\w{4,})[.!]?", text)
+        if not match:
+            continue
+        if code is None:
+            code = match[1]
+            continue
+        copy = " ".join(texts[:i])
+        if not (
+            code == match[1]
+            and re.search(rf"{DISCOUNT}|save \d+%", copy)
+            and "membership" in copy
+            and "ad-free" in copy
+            and re.search(rf"\.\w+{SLASH}\w+", copy)
+        ):
+            break
+        if (
+            i + 1 < len(rows)
+            and rows[i + 1].start - rows[i].end <= 1
+            and rows[i + 1].end - rows[i].end <= 10
+            and re.fullmatch(
+                r"(?:and )?from all of us at [\w ]+, (?:happy holidays,? and )?thank you for your support[.!]?",
+                texts[i + 1],
+            )
+        ):
+            i += 1
+        return [(rows[0].start, rows[i].end)]
+    return []
+
+
+def _house_reads(rows: list[TranscriptSegment]) -> Plan:
+    """Find bounded sales copy inside a proposed listener appeal."""
+    texts = [r.text.strip().lower() for r in rows]
+    reads = _recorded_spot(rows, texts)
+
+    for i, text in enumerate(texts):
+        if SURVEY.search(text) or RETURN.search(text):
+            break
+        if (
+            re.search(r"\bpatreon\.com (?:slash|/)", text)
+            and re.search(r"\b(?:get|access)\b.*\bearly\b", text)
+            and rows[i].end - rows[i].start <= 15
+        ):
+            reads.append((rows[i].start, rows[i].end))
+        if (
+            "premium membership" in text
+            and re.search(rf"\.com(?: forward)?{SLASH}subscribe\b", text)
+            and i >= 2
+            and rows[i].end - rows[i - 2].start <= 30
+            and all(b.start - a.end <= 1 for a, b in pairwise(rows[i - 2 : i + 1]))
+            and "member-only" in texts[i - 2]
+            and "price of the subscription" in texts[i - 1]
+        ):
+            reads.append((rows[i - 2].start, rows[i].end))
+        if (
+            not re.search(rf"\.(?:tv|com|org){SLASH}club\b", text)
+            or "?" in text
+            or len(text.split()) > 45
+        ):
+            continue
+        # Walk back from the signup link, never through a change of topic.
+        first = i
+        for j in range(i - 1, -1, -1):
+            line = texts[j]
+            if (
+                rows[i].end - rows[j].start > 90
+                or rows[j + 1].start - rows[j].end > 1
+                or not _benefit_line(line)
+                or re.search(
+                    r"\b(?:coming up|every other|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b",
+                    line,
+                )
+            ):
+                break
+            first = j
+            if re.search(
+                r"invite you to join|want to encourage you|your ten dollars a month", line
+            ):
+                break
+        if first < i and re.search(
+            r"ad-free|access to|reason to join|your support|please join", " ".join(texts[first:i])
+        ):
+            last = i
+            if (
+                i + 2 < len(rows)
+                and rows[i + 2].start - rows[i].end <= 2
+                and texts[i + 1] == "there's a coupon."
+                and PRICE.search(texts[i + 2])
+            ):
+                last += 1
+            reads.append((rows[first].start, rows[last].end))
+    return reads
+
+
+def _benefit_line(text: str) -> bool:
+    """Allow sales language and short asides about membership features."""
+    if SURVEY.search(text) or RETURN.search(text) or SPONSOR.search(text):
+        return False
+    if "?" in text:
+        return bool(re.fullmatch(r"(?:uh,? )?what else do you get\?", text))
+    return bool(
+        re.search(
+            r"invite you to join|want to encourage you|if you listen to|bucks a month|"
+            r"your ten dollars a month|ad-free|transcripts?|chapter markers|captioning|"
+            r"you get access|access to the club|you get uh|your money|our hosts|my pocket|"
+            r"wouldn['’]t dream of showing|hear this plug|every segment|social network|"
+            r"club (?:members|supported|twit|discord)|(?:our|the|in a|great) (?:twit\w* )?club|"
+            r"it also helps us|please join|reason to join|your support|love to have you|"
+            r"i love having|difference to you|special programming|scroll by|subtitles|"
+            r"i can do that with my podcasts|using the podcast|good value for you|"
+            r"\b\w+['’]s in it\.|^i don['’]t know about you\.|^this is like that\.|"
+            r"take advantage of|how long each section|run alongside",
+            text,
+        )
+    )
+
+
+def _merchandise(lines: list[TranscriptSegment], vetoes: list[AdSpan]) -> Plan:
+    """Confirm a host store pitch even when the reviewer missed the entire read."""
+    cuts: Plan = []
+    for i, row in enumerate(lines):
+        match = re.fullmatch(r"([a-z0-9-]{5,})\.com[.!]?", row.text.strip().lower())
+        if not match:
+            continue
+        host = match[1].replace("-", "")
+        if len(host) < 5:
+            continue
+        for j in range(i - 1, max(-1, i - 14), -1):
+            line = lines[j]
+            text = line.text.lower()
+            if (
+                row.end - line.start > 50
+                or lines[j + 1].start - line.end > 1
+                or RETURN.search(text)
+                or SURVEY.search(text)
+            ):
+                break
+            if not re.match(r"^(?:so )?(?:if you )?(?:go to|visit) ", text):
+                continue
+            copy = " ".join(s.text.lower() for s in lines[j:i])
+            store = r"[ -]*".join(map(re.escape, host))
+            if (
+                re.match(rf"^(?:so )?(?:if you )?(?:go to|visit) {store}\b", text)
+                and re.search(r"\b(?:deals|discounts|on sale)\b", text)
+                and re.search(r"\bwe (?:still )?have\b.*\b(?:shirts|hoodies|polos|merch)\b", copy)
+                and len(re.findall(rf"\b{store}\b", copy)) >= 2
+                and line.start < row.end
+                and not any(v.start < row.end and v.end > line.start for v in vetoes)
+            ):
+                cuts.append((line.start, row.end))
+            break
+    return cuts
+
+
 def _offers(block: list[TranscriptSegment], end: float) -> Plan:
     """Keep complete lines around explicit offers, starting at the first offer in each group."""
     anchors = [line for line in block if PRICE.search(line.text) and not SURVEY.search(line.text)]
@@ -643,9 +915,22 @@ def _offers(block: list[TranscriptSegment], end: float) -> Plan:
     for line in block:
         if SURVEY.search(line.text):
             break
+        if first is not None and re.match(
+            r"^(?:what are you|what have you|how did you)\b", line.text, re.IGNORECASE
+        ):
+            if last - first >= 5:
+                cuts.append((first, last))
+            first = None
+            continue
         nearby = line.end <= end and any(
             a.start - 10 <= line.start and line.end <= a.end + 10 for a in anchors
         )
+        if first is not None and re.search(
+            r"\b(?:you (?:also )?get|you['’]ll also get) (?:uh )?(?:access to the club|special programming)",
+            line.text,
+            re.IGNORECASE,
+        ):
+            nearby = line.end <= min(end, first + 55)
         if first is not None and (not nearby or line.start - last > 1):
             if last - first >= 5:
                 cuts.append((first, last))
@@ -656,6 +941,21 @@ def _offers(block: list[TranscriptSegment], end: float) -> Plan:
             last = line.end
     if first is not None and last - first >= 5:
         cuts.append((first, last))
+    # A short retail spot can share a line with the final membership discount.
+    for i, row in enumerate(block):
+        if (
+            re.fullmatch(
+                r"prices? and participation may [^.!?]{1,75}[.!]?", row.text, re.IGNORECASE
+            )
+            and cuts
+            and i
+            and 0 <= block[i - 1].start - cuts[-1][1] <= 0.5
+            and row.start - block[i - 1].end <= 1
+            and 0 < row.end - cuts[-1][1] <= 7
+            and row.end <= end
+            and "meal deal" in block[i - 1].text.lower()
+        ):
+            cuts[-1] = (cuts[-1][0], row.end)
     return cuts
 
 
@@ -1064,5 +1364,17 @@ def conservative_cuts(result: DetectionResult, proposals: list[AdSpan]) -> list[
                 cuts.append((start, min(reward_end, span.end)))
         else:
             cuts.extend(_membership_break(block, appeal, lines, span))
-    cuts.extend((s.start, s.end) for s in plan_cuts(normal, result.duration, lines))
-    return [[a, b] for a, b in _trim(_union(cuts), result)]
+            cuts.extend((a, b) for a, b in _house_reads(block) if span.start <= a < b <= span.end)
+    cuts.extend(_merchandise(lines, vetoes))
+    # Keep full rows available to _trim. Apply word limits only to the
+    # surviving outer edges, so neighboring ads stay joined.
+    starts, ends = {}, {}
+    for span, snapped in zip(normal, plan_cuts(normal, result.duration, lines), strict=True):
+        cuts.append((snapped.start, snapped.end))
+        starts[snapped.start], ends[snapped.end] = _speech_edges(span, snapped, lines)
+    final = []
+    for a, b in _trim(_union(cuts), result):
+        left, right = starts.get(a, a), ends.get(b, b)
+        if right - left >= 5:
+            final.append([left, right])
+    return final

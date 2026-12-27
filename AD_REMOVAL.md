@@ -388,11 +388,26 @@ the same model response and applies existing cut refinement. As in normal
 refinement, reviewer vetoes constrain extensions and joins. They do not
 automatically reject an overlapping model proposal.
 
-Protection version 7 applies English cues for mixed opening lines, returns to
+Protection version 8 applies English cues for mixed opening lines, returns to
 the show and repeated sponsor URLs. In membership and listener appeals it
-keeps only clusters of complete lines near an explicit price, trial, coupon
-or ad-free offer. Cuts start at the first offer and stop before surveys.
-Cuts under five seconds are dropped.
+normally cuts clusters near an explicit price, trial, coupon or ad-free
+offer. Cuts under five seconds are dropped.
+
+- A recorded opening membership spot can include the greeting and sign-off
+  when a repeated promo code, discount, ad-free benefit and destination
+  agree. In host reads the policy follows benefit language around signup
+  links and checks for program announcements, questions and surveys.
+  Direct premium subscription and early-access pitches can be cut separately
+  from funding disclosures or release dates.
+- A repeated sponsor destination can include a short reminder, matching
+  spelled-out host and path, or a bounded legal disclaimer.
+- For timed speech, the worker limits outward splice padding after trimming
+  the proposal. Detached opening punctuation can precede the actual first
+  word. Mixed sponsor handoffs require matching text and token timing.
+- An independent merchandise check can add a cut even without a model range.
+  It requires a store invitation with a deal, host inventory, repeated store
+  name and matching closing domain within 50 seconds. Review vetoes, returns,
+  surveys and gaps over one second block this check.
 
 A long exchange with multiple questions and a reply may contain a brief
 offer. When the proposal has no sponsor credit and a single late sales
