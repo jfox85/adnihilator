@@ -388,7 +388,7 @@ the same model response and applies existing cut refinement. As in normal
 refinement, reviewer vetoes constrain extensions and joins. They do not
 automatically reject an overlapping model proposal.
 
-Protection version 5 applies English cues for mixed opening lines, returns to
+Protection version 6 applies English cues for mixed opening lines, returns to
 the show and repeated sponsor URLs. In membership and listener appeals it
 keeps only clusters of complete lines near an explicit price, trial, coupon
 or ad-free offer. Cuts start at the first offer and stop before surveys.
@@ -411,13 +411,19 @@ proposal when the transcript provides supporting evidence.
   the sponsor credit or be named near the opening of the read. A credited
   advertiser can also put the discount before the link. A spoken discount
   with a missing percent sign needs a code prompt, matching product and
-  matching spoken domain.
+  matching spoken domain. A named invitation to join through a host link
+  must match the opening product, discounted path and repeated destination.
+  A spoken discount can precede a short membership guarantee when the
+  sponsor is credited and the host repeats the link.
 - An opening invitation to try a named app matches a download and enrollment
   request at the brand's domain. A spelled-out closing link can differ by
   one omitted vowel if the campaign path also matches.
 
 The reviewer treats loyalty rewards as commercial only when it finds a
-sales URL and a nearby disclaimer. A new sponsor credit after a membership
+sales URL and a nearby disclaimer. A card welcome offer can also end
+with terms before the URL when it names the issuer twice, states the
+points and spending requirement and links to the issuer. Only a short
+spoken path can extend that cut. A new sponsor credit after a membership
 starts a separate check for that advertiser's closing offer. A later line
 can start before the opening credit due to overlapping transcript timings.
 Interior overlaps still provide evidence in transcript order. Cuts stay
@@ -444,13 +450,27 @@ original files and model usage intact and needs no additional inference.
 
 Use the same private labels as the cut scorer. Each case needs an artifact
 path, segment checksum, and inclusive zero-based `remove` and `keep` ranges.
+For mixed lines, optional `tokens` entries have the form
+`["keep" or "remove", line, first_token, last_token]` with inclusive indices.
+A case can pin the full `fingerprint` of a past review. Pinned cases require
+the matching cached decision and transcript digest even with `--run`.
+
+For production replay supply `--descriptions` with a private JSON object
+mapping every episode ID (artifact filename without extension) to its
+description. Missing IDs fail the case. Without the map, a case can carry
+its own `description`. If neither is supplied, saved timestamp artifacts
+use their original spans and other cases follow the transcript path.
+The worker's high-confidence chapter cuts take priority in all three
+plans, skip inference and transcript snapping, and fail if they exceed the
+audio duration. The per-episode `source` records which route ran.
+
 Run from the repo root. The first command scores cached decisions only.
 The second sends any missing transcripts to the proxy. Add `--replay-v2`
 to compare older version 1 artifacts with current boundary refinement.
 
 ```bash
-python -m scripts.compare_shadow data/artifacts --cases "$LABELS"
-python -m scripts.compare_shadow data/artifacts --cases "$LABELS" --run
+python -m scripts.compare_shadow data/artifacts --cases "$LABELS" --descriptions "$DESCRIPTIONS"
+python -m scripts.compare_shadow data/artifacts --cases "$LABELS" --descriptions "$DESCRIPTIONS" --run
 ```
 
 The final JSON line summarizes each plan’s time-weighted precision and recall, lost show
@@ -482,7 +502,7 @@ validation errors, or an unsafe timeline. No cut can exceed 600 seconds and
 the total cannot exceed a third of the recording. A valid empty plan keeps
 the whole recording. Successful review replaces the baseline plan, including
 where the two disagree. The same refinement and veto semantics apply as in
-shadow protection version 5. Already protected intervals bypass further snapping.
+shadow protection version 6. Already protected intervals bypass further snapping.
 
 The worker reports `sonnet` as the completion source on success. The local
 detection artifact contains the chosen spans, original detector name and a

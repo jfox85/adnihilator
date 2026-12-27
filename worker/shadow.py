@@ -126,6 +126,10 @@ def _usage(completion: ChatCompletion) -> dict[str, Any]:
     }
 
 
+def _valid_fingerprint(value: str) -> bool:
+    return len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
 def compare(
     artifact: Path,
     output: Path,
@@ -133,6 +137,7 @@ def compare(
     baseline_cost: float | None = None,
     expected_digest: str | None = None,
     cached_only: bool = False,
+    pinned_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Compare one finished artifact. Write a private sidecar without transcript text."""
     raw = artifact.read_bytes()
@@ -149,11 +154,20 @@ def compare(
     if model.split("/")[-1] != MODEL:
         raise ValueError("Unsupported shadow model")
     fingerprint = hashlib.sha256(raw + PROMPT.encode() + model.encode()).hexdigest()
+    if pinned_fingerprint is not None:
+        # Reproduce a historical prompt only from its exact saved decision.
+        if not cached_only or not expected_digest or not _valid_fingerprint(pinned_fingerprint):
+            raise ValueError("Pinned reviews require cache-only mode and a transcript digest")
+        fingerprint = pinned_fingerprint
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = output / f"{artifact.stem}-{fingerprint[:20]}.json"
     if path.exists():
         saved = json.loads(path.read_bytes())
-        if saved["fingerprint"] != fingerprint or saved["segments_sha256"] != digest:
+        if (
+            saved["fingerprint"] != fingerprint
+            or saved["segments_sha256"] != digest
+            or saved["model"] != MODEL
+        ):
             raise ValueError("Stale comparison")
         # Reuse the original inference when the local policy changes. Leave old files intact.
         if (
