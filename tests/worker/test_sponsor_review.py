@@ -60,6 +60,7 @@ def test_targeted_recovery() -> None:
     assert info["sponsor_coverage"] == {"Vuori": "covered"}
     body = post.call_args.kwargs["json"]["messages"][-1]["content"]
     assert json.loads(body)["listed_offers"] == OFFER
+    assert "sound-alikes" in json.loads(body)["task"]
     assert "private" not in body and len(json.loads(body)["transcript"]) < 28
 
 
@@ -231,3 +232,117 @@ def test_shared_code_is_only_a_lead() -> None:
     """A podcast's common discount code does not prove advertiser identity."""
     result = _result(["Our sponsor is OtherCo, use code SAVE.", "Visit example.com for 10% off."])
     assert sponsor_review.initial_plan(result, OFFER, [{"first": 0, "last": 1}], []) == []
+
+
+@pytest.mark.parametrize(
+    "brand,credit,offer",
+    [
+        ("Bilt Rewards", "Built", "Apply today at join built.com slash hacks."),
+        ("LMNT", "Element", "Get a free sample pack at example.com slash L-M-N-T."),
+    ],
+)
+def test_spoken_offer(brand: str, credit: str, offer: str) -> None:
+    """A spoken name plus an offer and destination can rescue a model read."""
+    offers = sponsor_review.hints([Sponsor(name=brand)])
+    rows = [
+        f"This episode is brought to you by {credit}.",
+        offer,
+        "Thank you for being here.",
+    ]
+    result = _result(rows)
+    assert sponsor_review.initial_plan(
+        result, offers, [{"first": 0, "last": 2}], []
+    ) == [[0, 16]]
+    result.segments[0].text = "The things we built were made from an element."
+    assert (
+        sponsor_review.initial_plan(result, offers, [{"first": 0, "last": 2}], []) == []
+    )
+
+
+def test_policy_pause() -> None:
+    """Only a tightly bounded insurance disclaimer may follow the longer pause."""
+    result = _result(READ + ["Policies issued by Example Life."])
+    result.segments[-1].start += 3.2
+    ranges = [{"first": 0, "last": 3}]
+    assert sponsor_review.initial_plan(result, OFFER, ranges, []) == [[0, 32]]
+    result.segments[-1].text = "Let's talk about insurance."
+    assert sponsor_review.initial_plan(result, OFFER, ranges, []) == []
+
+
+def test_referral_line_only() -> None:
+    """Do not remove adjacent points advice or cross an explicit veto."""
+    result = _result(
+        [
+            "The spending threshold matters.",
+            "I'll put my referral code in the show notes or you can go to example.com slash deal.",
+            "That should take $30 off, which could make you ineligible.",
+        ]
+    )
+    assert sponsor_review.initial_plan(result, OFFER, [], []) == [[8, 16]]
+    result.model_info["review_vetoes"] = [[11, 12]]
+    assert sponsor_review.initial_plan(result, OFFER, [], []) == []
+
+
+def test_membership_disclosure() -> None:
+    """The funding explanation is distinct from the membership offer."""
+    rows = [
+        "If you're interested in hearing the rest, become a premium member.",
+        "We rely on our members to do this without relying on paid ads.",
+        "And in return, we offer exclusive member-only content.",
+        "Members receive more than the price of the subscription.",
+        "For premium membership benefits visit example.com slash subscribe.",
+    ]
+    with patch("httpx.post", return_value=reply('{"ads":[{"first":0,"last":4}]}')):
+        spans, _ = production_review.select_cuts(_rows(rows), 300, [], [])
+    assert [(s.start, s.end) for s in spans] == [(0, 8), (16, 40)]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [
+            "Join Club Twit.",
+            "You get ad-free access.",
+            "Visit twit.tv slash club twit.",
+        ],
+        ["Support us at example.com by becoming a paid subscriber."],
+        [
+            "Acast powers the world's best podcasts.",
+            "Here's a show that we recommend.",
+            "Listen in your podcast app.",
+            "The new Whoop is here.",
+            "Choose from our memberships.",
+            "Join Whoop today.",
+        ],
+    ],
+)
+def test_confirmed_membership(rows: list[str]) -> None:
+    """A confirmed appeal must stop at unrelated content or a veto."""
+    from worker.shadow_protections import _promotion_cuts, conservative_cuts
+
+    end = 8 * len(rows)
+    assert _promotion_cuts(_rows(rows)) == [(0, end)]
+    assert not _promotion_cuts(_rows([*rows[:-1], "Back to the show.", rows[-1]]))
+    result = _result(rows)
+    result.model_info["review_vetoes"] = [[0, end]]
+    span = AdSpan(start=0, end=end, confidence=1, reason="shadow")
+    assert not conservative_cuts(result, [span])
+
+
+def test_recorded_membership_pre_roll() -> None:
+    """The established recorded-spot rule still requires two matching codes."""
+    from worker.shadow_protections import _house_reads
+
+    rows = _rows(
+        [
+            "Hi, it's our holiday sale.",
+            "Save 10% on a membership for ad-free shows.",
+            "Use promo code WINTER.",
+            "Visit example.com slash club.",
+            "Use promo code WINTER.",
+        ]
+    )
+    vetoes = [AdSpan(start=0, end=120, confidence=0, reason="opening")]
+    assert _house_reads(rows, vetoes) == [(0, 40)]
+    rows[-1].text = "Use promo code SPRING."
+    assert not _house_reads(rows, vetoes)

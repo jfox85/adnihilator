@@ -7,7 +7,7 @@ from adnihilator.cut_refinement import refine_cuts
 from adnihilator.models import AdSpan, DetectionResult, TranscriptSegment
 from adnihilator.splice import plan_cuts
 
-VERSION = 9
+VERSION = 10
 Plan = list[tuple[float, float]]
 HOUSE = re.compile(
     r"\b(?:club|our members|patreon|ad.free versions?|listener survey|support us|"
@@ -173,6 +173,11 @@ def _after_url(rows: list[TranscriptSegment], index: int, domains: set[str]) -> 
             or SURVEY.search(text)
         ):
             break
+        if re.fullmatch(r"link is in the description[.!]?", text, re.IGNORECASE):
+            return line.end
+        tagline = re.fullmatch(r"meet your match on (\w+)[.!]?", text, re.IGNORECASE)
+        if tagline and any(d.split(".")[0] == tagline[1].lower() for d in domains):
+            return line.end
         if re.fullmatch(r"please (?:drink|enjoy) responsibly[.!]?", text, re.IGNORECASE):
             end = line.end
             if i + 1 < len(rows) and re.fullmatch(
@@ -203,8 +208,8 @@ def _after_url(rows: list[TranscriptSegment], index: int, domains: set[str]) -> 
             OFFER_COPY.match(text)
             or LEGAL_COPY.match(text)
             or re.fullmatch(
-                r"(?:policies issued by [a-z ]{1,60}insurance company(?:, not available in certain states)?|"
-                r"prices subject to underwriting(?: and health questions)?)[.!]?",
+                r"(?:policies issued by [a-z ]{1,60}(?:insurance|assurance) company(?:, not available in certain states)?|"
+                r"price(?:s| is) subject to underwriting(?: and health questions)?)[.!]?",
                 text,
                 re.IGNORECASE,
             )
@@ -780,10 +785,10 @@ def _recorded_spot(rows: list[TranscriptSegment], texts: list[str]) -> Plan:
     return []
 
 
-def _house_reads(rows: list[TranscriptSegment]) -> Plan:
+def _house_reads(rows: list[TranscriptSegment], vetoes: list[AdSpan]) -> Plan:
     """Find bounded sales copy inside a proposed listener appeal."""
     texts = [r.text.strip().lower() for r in rows]
-    reads = _recorded_spot(rows, texts)
+    reads: Plan = []
 
     for i, text in enumerate(texts):
         if SURVEY.search(text) or RETURN.search(text):
@@ -841,7 +846,11 @@ def _house_reads(rows: list[TranscriptSegment]) -> Plan:
             ):
                 last += 1
             reads.append((rows[first].start, rows[last].end))
-    return reads
+    # Preserve the existing independent two-code check for recorded pre-rolls.
+    # A broad opening veto can cover an entire confirmed discount spot.
+    return _recorded_spot(rows, texts) + [
+        (a, b) for a, b in reads if not any(v.start < b and v.end > a for v in vetoes)
+    ]
 
 
 def _benefit_line(text: str) -> bool:
@@ -1321,6 +1330,127 @@ def _membership_break(
     return cuts
 
 
+def _promotion_cuts(rows: list[TranscriptSegment]) -> Plan:
+    """Require a model proposal with independent opening, body and closing cues."""
+    if not rows or rows[-1].end - rows[0].start > 135:
+        return []
+    if any(b.start - a.end > 1 for a, b in pairwise(rows)):
+        return []
+    lines = [row.text.lower().strip() for row in rows]
+    first, last = lines[0], lines[-1]
+    text = " ".join(lines)
+    if (
+        RETURN.search(text)
+        or SURVEY.search(text)
+        or re.search(
+            r"\b(?:our guest|back to|let['’]s talk|next question|coming up|full disclosure)\b",
+            text,
+        )
+    ):
+        return []
+    if re.search(r"\.com(?: forward)? slash subscribe[.!]?$", last):
+        # Keep the preview, sign-off and funding disclosure, even when the
+        # model grouped them with the sales pitch.
+        if len(rows) == 2 and "membership benefits" in first and "learn more" in last:
+            return [(_speech_start(rows[-1]), rows[-1].end)]
+        if "premium membership" not in text or "price of the subscription" not in text:
+            return []
+        if not any(
+            "become a premium member" in t or "without relying on paid ads" in t
+            for t in lines[:2]
+        ):
+            return []
+        reads = []
+        for i, line in enumerate(lines):
+            if i < 2 and re.match(
+                r"if you['’]re interested in hearing .+become a premium member[.!]?$",
+                line,
+            ):
+                reads.append((_speech_start(rows[i]), rows[i].end))
+            if "price of the subscription" not in line:
+                continue
+            start = i
+            if i and re.match(
+                r"and in return, we offer exclusive member.only content", lines[i - 1]
+            ):
+                start -= 1
+            if all(
+                re.search(
+                    r"price of the subscription|benefits|member.only|newsletter|show notes|ama episodes|"
+                    r"private podcast feed|previous episodes|these episodes|responses to subscriber",
+                    t,
+                )
+                for t in lines[start:]
+            ):
+                reads.append((_speech_start(rows[start]), rows[-1].end))
+            break
+        return reads
+
+    whole = [(_speech_start(rows[0]), rows[-1].end)]
+    if "join club twit" in first and len(rows) <= 16:
+        return (
+            whole
+            if (
+                "access" in text
+                and (re.search(r"add?[ -]free", text) or "dollars a month" in text)
+                and any(
+                    re.search(r"twit\.tv slash club ?twit[.!]?$", t) for t in lines[-2:]
+                )
+                and (
+                    re.search(r"twit\.tv slash club ?twit[.!]?$", last)
+                    or last
+                    in {
+                        "and thank you so much.",
+                        "if you're not a member, please, we'd love to have you.",
+                    }
+                )
+                and all(
+                    _benefit_line(line)
+                    or re.search(
+                        r"add free versions|club|member|support|access|special content|price of|our shows|makes a difference|"
+                        r"operating costs|huge portion|we can do more|important these days|thank you|love to have you",
+                        line,
+                    )
+                    for line in lines
+                )
+            )
+            else []
+        )
+    if (
+        len(rows) <= 2
+        and "support us at" in first
+        and "becoming a paid subscriber" in first
+    ):
+        return whole if ".com" in first and "paid subscriber" in last else []
+    if "welcome offers" in first and len(rows) <= 6:
+        return (
+            whole
+            if (
+                "before we jump into" in first
+                and "using our links" in text
+                and ".com slash" in text
+                and "support us" in " ".join(lines[-2:])
+                and ("support us" in last or last == "it really means a lot.")
+            )
+            else []
+        )
+    # A trailer and a device membership spot can arrive as one inserted break.
+    if "powers the world's best podcasts" in first and "podcast app" in text:
+        return (
+            whole
+            if (
+                "show that we recommend" in text
+                and "memberships" in text
+                and re.fullmatch(r"join \w+ today[.!]?", last) is not None
+                and f"new {last.split()[1]} is here" in text
+                and any("podcast app" in line for line in lines[:-2])
+                and "?" not in text
+            )
+            else []
+        )
+    return []
+
+
 def conservative_cuts(result: DetectionResult, proposals: list[AdSpan]) -> list[list[float]]:
     """Refine independent proposals on the original timeline without changing production spans."""
     lines = result.segments
@@ -1364,7 +1494,9 @@ def conservative_cuts(result: DetectionResult, proposals: list[AdSpan]) -> list[
                 cuts.append((start, min(reward_end, span.end)))
         else:
             cuts.extend(_membership_break(block, appeal, lines, span))
-            cuts.extend((a, b) for a, b in _house_reads(block) if span.start <= a < b <= span.end)
+            cuts.extend(
+                (a, b) for a, b in _house_reads(block, vetoes) if span.start <= a < b <= span.end
+            )
     cuts.extend(_merchandise(lines, vetoes))
     # Keep full rows available to _trim. Apply word limits only to the
     # surviving outer edges, so neighboring ads stay joined.
@@ -1377,4 +1509,15 @@ def conservative_cuts(result: DetectionResult, proposals: list[AdSpan]) -> list[
         left, right = starts.get(a, a), ends.get(b, b)
         if right - left >= 5:
             final.append([left, right])
-    return final
+    # Refinement can discard a complete pitch on the first membership cue.
+    # Recheck only original model bounds, without bridging two proposals.
+    for span in proposals:
+        if span.confidence < 0.9 or any(v.start < span.end and v.end > span.start for v in vetoes):
+            continue
+        if span.end - span.start > 135 or any(a <= span.start and span.end <= b for a, b in final):
+            continue
+        rows = [r for r in lines if span.start <= r.start and r.end <= span.end]
+        for start, end in _promotion_cuts(rows):
+            if end - start >= 5:
+                final.append([start, end])
+    return [[a, b] for a, b in _union([(a, b) for a, b in final])]
