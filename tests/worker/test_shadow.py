@@ -337,10 +337,10 @@ class TestConservative:
         post.assert_called_once()
         assert record["shadow"] == [[0, 29.15]]
         assert record["conservative"] == expected
-        assert record["protection_version"] == 7
+        assert record["protection_version"] == 8
         assert json.loads(artifact.read_text()) == data
 
-    @pytest.mark.parametrize("version", [None, 1, 2, 3, 4, 5, 6])
+    @pytest.mark.parametrize("version", [None, 1, 2, 3, 4, 5, 6, 7])
     def test_replay_legacy_decision(
         self, artifact: Path, tmp_path: Path, version: int | None
     ) -> None:
