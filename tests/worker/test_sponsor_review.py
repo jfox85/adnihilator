@@ -327,3 +327,22 @@ def test_confirmed_membership(rows: list[str]) -> None:
     result.model_info["review_vetoes"] = [[0, end]]
     span = AdSpan(start=0, end=end, confidence=1, reason="shadow")
     assert not conservative_cuts(result, [span])
+
+
+def test_recorded_membership_pre_roll() -> None:
+    """The established recorded-spot rule still requires two matching codes."""
+    from worker.shadow_protections import _house_reads
+
+    rows = _rows(
+        [
+            "Hi, it's our holiday sale.",
+            "Save 10% on a membership for ad-free shows.",
+            "Use promo code WINTER.",
+            "Visit example.com slash club.",
+            "Use promo code WINTER.",
+        ]
+    )
+    vetoes = [AdSpan(start=0, end=120, confidence=0, reason="opening")]
+    assert _house_reads(rows, vetoes) == [(0, 40)]
+    rows[-1].text = "Use promo code SPRING."
+    assert not _house_reads(rows, vetoes)

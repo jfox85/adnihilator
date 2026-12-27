@@ -785,10 +785,10 @@ def _recorded_spot(rows: list[TranscriptSegment], texts: list[str]) -> Plan:
     return []
 
 
-def _house_reads(rows: list[TranscriptSegment]) -> Plan:
+def _house_reads(rows: list[TranscriptSegment], vetoes: list[AdSpan]) -> Plan:
     """Find bounded sales copy inside a proposed listener appeal."""
     texts = [r.text.strip().lower() for r in rows]
-    reads = _recorded_spot(rows, texts)
+    reads: Plan = []
 
     for i, text in enumerate(texts):
         if SURVEY.search(text) or RETURN.search(text):
@@ -846,7 +846,11 @@ def _house_reads(rows: list[TranscriptSegment]) -> Plan:
             ):
                 last += 1
             reads.append((rows[first].start, rows[last].end))
-    return reads
+    # Preserve the existing independent two-code check for recorded pre-rolls.
+    # A broad opening veto can cover an entire confirmed discount spot.
+    return _recorded_spot(rows, texts) + [
+        (a, b) for a, b in reads if not any(v.start < b and v.end > a for v in vetoes)
+    ]
 
 
 def _benefit_line(text: str) -> bool:
@@ -1491,9 +1495,7 @@ def conservative_cuts(result: DetectionResult, proposals: list[AdSpan]) -> list[
         else:
             cuts.extend(_membership_break(block, appeal, lines, span))
             cuts.extend(
-                (a, b) for a, b in _house_reads(block)
-                if span.start <= a < b <= span.end
-                and not any(v.start < b and v.end > a for v in vetoes)
+                (a, b) for a, b in _house_reads(block, vetoes) if span.start <= a < b <= span.end
             )
     cuts.extend(_merchandise(lines, vetoes))
     # Keep full rows available to _trim. Apply word limits only to the
