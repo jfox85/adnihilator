@@ -17,7 +17,7 @@ from adnihilator.models import AdSpan, DetectionResult
 from adnihilator.provider_responses import completed_openai_text
 from adnihilator.splice import plan_cuts
 
-from . import shadow_protections
+from . import shadow_protections, sponsor_review
 
 MODEL = "claude-sonnet-5-6"
 PROMPT = """Independently review an entire podcast transcript for advertising. Each row
@@ -75,9 +75,62 @@ def _proposals(result: DetectionResult, review: Review) -> list[AdSpan]:
     return spans
 
 
-def _protect(record: dict[str, Any], result: DetectionResult, proposals: list[AdSpan]) -> None:
-    record["conservative"] = shadow_protections.conservative_cuts(result, proposals)
+def _protect(
+    record: dict[str, Any],
+    result: DetectionResult,
+    proposals: list[AdSpan],
+    offers: list[dict] | None = None,
+    *,
+    model: str | None = None,
+    deadline: float | None = None,
+    primary: dict[str, Any] | None = None,
+) -> None:
+    """Use the same checked plan for publication and cache-only replays."""
+    cuts = shadow_protections.conservative_cuts(result, proposals)
     record["protection_version"] = shadow_protections.VERSION
+    record["conservative"] = cuts
+    if not offers:
+        return
+    cuts = sponsor_review.initial_plan(result, offers, record["ranges"], cuts)
+    before, windows = sponsor_review.coverage(result, offers, cuts)
+    record["sponsor_coverage"] = before
+    record["conservative"] = cuts
+    if not windows:
+        return
+    if primary is not None:
+        # The outer watchdog can return this immutable-by-convention snapshot
+        # if a streaming recovery response outlives its HTTP timeout.
+        primary.update(record, recovery_status="timeout")
+    windows = windows[:4]
+    rows = sponsor_review.focused_rows(result, offers, windows)
+    digest = hashlib.sha256(rows.encode()).hexdigest()
+    if model:
+        remaining = min(5.0, deadline - time.monotonic() - 0.5) if deadline else 5.0
+        if remaining < 1 or len(rows.encode()) > 60_000:
+            record["recovery_status"] = "skipped"
+            return
+        try:
+            response = _request(model, rows, timeout=remaining)
+            if response.model.split("/")[-1] != MODEL:
+                raise ValueError("Unexpected response model")
+            record["recovery_usage"] = _usage(response)
+            review = Review.model_validate_json(completed_openai_text(response))
+            _proposals(result, review)
+            record["recovery_ranges"] = review.model_dump()["ads"]
+            record["recovery_digest"] = digest
+        except Exception as exc:  # noqa: BLE001 - retain the validated first pass
+            # Optional recovery must not discard the complete primary review.
+            record["recovery_status"] = type(exc).__name__
+            return
+    if record.get("recovery_digest") != digest:
+        record["recovery_status"] = "uncached"
+        return
+    recovered = sponsor_review.restore_reads(
+        result, offers, cuts, record["recovery_ranges"], windows
+    )
+    record["recovery_status"] = "expanded" if recovered != cuts else "unchanged"
+    record["conservative"] = recovered
+    record["sponsor_coverage"] = sponsor_review.coverage(result, offers, recovered)[0]
 
 
 def transcript_rows(result: DetectionResult) -> str:
@@ -138,6 +191,7 @@ def compare(
     expected_digest: str | None = None,
     cached_only: bool = False,
     pinned_fingerprint: str | None = None,
+    offers: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Compare one finished artifact. Write a private sidecar without transcript text."""
     raw = artifact.read_bytes()
@@ -153,7 +207,9 @@ def compare(
     model = os.environ.get("ADNIHILATOR_SHADOW_MODEL", MODEL)
     if model.split("/")[-1] != MODEL:
         raise ValueError("Unsupported shadow model")
-    fingerprint = hashlib.sha256(raw + PROMPT.encode() + model.encode()).hexdigest()
+    offers = result.model_info.get("sponsor_hints", []) if offers is None else offers
+    context = json.dumps(offers, sort_keys=True).encode() if offers else b""
+    fingerprint = hashlib.sha256(raw + PROMPT.encode() + model.encode() + context).hexdigest()
     if pinned_fingerprint is not None:
         # Reproduce a historical prompt only from its exact saved decision.
         if not cached_only or not expected_digest or not _valid_fingerprint(pinned_fingerprint):
@@ -170,12 +226,11 @@ def compare(
         ):
             raise ValueError("Stale comparison")
         # Reuse the original inference when the local policy changes. Leave old files intact.
-        if (
-            saved["status"] == "ok"
-            and saved.get("protection_version") != shadow_protections.VERSION
+        if saved["status"] == "ok" and (
+            pinned_fingerprint or saved.get("protection_version") != shadow_protections.VERSION
         ):
             proposals = _proposals(result, Review(ads=saved["ranges"]))
-            _protect(saved, result, proposals)
+            _protect(saved, result, proposals, offers)
         return saved
     if cached_only:
         raise FileNotFoundError("No matching comparison")
@@ -208,7 +263,11 @@ def compare(
         # Keep usage for invalid completions. Never cache model text or pass it to logs.
         record["status"] = "invalid"
     else:
-        _protect(record, result, proposals)
+        _protect(record, result, proposals, offers, model=model)
+        record["elapsed_s"] = round(time.monotonic() - start, 2)
+        for key, value in record.get("recovery_usage", {}).items():
+            if value is not None:
+                record[key] = (record.get(key) or 0) + value
     content = json.dumps(record, allow_nan=False)
     with tempfile.NamedTemporaryFile(mode="w", dir=output, delete=False) as tmp:
         tmp.write(content)

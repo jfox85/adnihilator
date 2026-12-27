@@ -10,8 +10,10 @@ from adnihilator.ad_timestamps import extract_ad_timestamps, timestamp_spans
 from adnihilator.cut_refinement import refine_boundaries
 from adnihilator.models import AdSpan, DetectionResult
 from adnihilator.splice import plan_cuts
+from adnihilator.sponsors import extract_sponsors_with_patterns
 from scripts.score_reviewed_cuts import Interval, added_intervals, covered_seconds
 from worker.shadow import compare
+from worker.sponsor_review import hints
 
 
 def windows(result: DetectionResult, labels: list[list[int]]) -> list[Interval]:
@@ -141,6 +143,7 @@ def main() -> None:
                     expected_digest=digest,
                     cached_only=not args.run or "fingerprint" in case,
                     pinned_fingerprint=case.get("fingerprint"),
+                    offers=hints(extract_sponsors_with_patterns(description)) if description else None,
                 )
                 if record["status"] != "ok":
                     raise ValueError("Invalid review")
