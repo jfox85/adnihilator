@@ -192,6 +192,7 @@ class Sponsor(BaseModel):
     name: str
     url: Optional[str] = None
     code: Optional[str] = None
+    offer: str | None = None
 
 
 class SponsorInfo(BaseModel):

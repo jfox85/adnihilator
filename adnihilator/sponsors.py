@@ -19,6 +19,34 @@ SPONSOR_TRIGGER_KEYWORDS = [
 ]
 
 
+def _partner_deals(text: str) -> list[Sponsor]:
+    """Read consecutive name/offer rows, allowing blank lines between deals."""
+    text = re.sub(r"</?(?:p|li|div|br|h[1-6])\b[^>]*>", "\n", text, flags=re.IGNORECASE)
+    deals = []
+    active = False
+    for raw in text.splitlines():
+        line = re.sub(r"<[^>]+>", "", raw).replace("\u2060", "").strip().lstrip("•-").strip()
+        if not line:
+            continue
+        if not active:
+            active = bool(re.fullmatch(r"(?:partner|sponsor)\s+deals?:?", line, re.IGNORECASE))
+            continue
+        match = re.fullmatch(r"([\w][\w &'’+.-]{0,48}):\s*(.+)", line)
+        if not match or line.lower().startswith(("for all ", "resources mentioned", "show notes")):
+            break
+        name, offer = match.groups()
+        link = re.search(r"""https?://[^\s<>"']+""", raw, re.IGNORECASE)
+        deals.append(
+            Sponsor(
+                name=name.strip(),
+                offer=offer.strip()[:240],
+                code=_extract_promo_code(offer),
+                url=link[0] if link else None,
+            )
+        )
+    return deals
+
+
 def extract_sponsors_with_patterns(description: str) -> list[Sponsor]:
     """Extract sponsors using regex patterns.
 
@@ -78,25 +106,10 @@ def extract_sponsors_with_patterns(description: str) -> list[Sponsor]:
                 sponsors.append(Sponsor(name=name, url=_clean_url(url)))
                 seen_names.add(name.lower())
 
-    # Pattern 3: Plain text "Partner Deals" or "Sponsor Deals" section
-    deals_section = re.search(
-        r'(?:Partner|Sponsor)\s+Deals?\s*\n(.*?)(?:\n\n|\n[A-Z]|\Z)',
-        text,
-        re.DOTALL | re.IGNORECASE
-    )
-    if deals_section:
-        section_text = deals_section.group(1)
-        # Lines like "Name: description with code CODE"
-        lines = section_text.strip().split('\n')
-        for line in lines:
-            match = re.match(r'^([A-Za-z0-9\s]+):\s*(.*)$', line.strip())
-            if match:
-                name = match.group(1).strip()
-                rest = match.group(2)
-                code = _extract_promo_code(rest)
-                if name.lower() not in seen_names:
-                    sponsors.append(Sponsor(name=name, code=code))
-                    seen_names.add(name.lower())
+    for sponsor in _partner_deals(text):
+        if sponsor.name.lower() not in seen_names:
+            sponsors.append(sponsor)
+            seen_names.add(sponsor.name.lower())
 
     # Pattern 4: Simple comma-separated list
     simple_list = re.search(

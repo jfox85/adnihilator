@@ -388,7 +388,7 @@ the same model response and applies existing cut refinement. As in normal
 refinement, reviewer vetoes constrain extensions and joins. They do not
 automatically reject an overlapping model proposal.
 
-Protection version 8 applies English cues for mixed opening lines, returns to
+Protection version 9 applies English cues for mixed opening lines, returns to
 the show and repeated sponsor URLs. In membership and listener appeals it
 normally cuts clusters near an explicit price, trial, coupon or ad-free
 offer. Cuts under five seconds are dropped.
@@ -517,6 +517,37 @@ and $10 per million output tokens for [Sonnet 5.6](https://www.anthropic.com/cla
 It does not measure a subscription charge or remaining quota. Shadow usage
 is incremental because the ordinary detector still runs.
 
+## Sponsor coverage after transcript review
+
+The worker extracts the complete Partner Deals list before detection. It reads
+blank-separated and HTML offers, deduplicates brands and saves bounded hints
+in the detection artifact. Each hint can contain a brand, spelling variants,
+offer, discount code and referral URL without query parameters.
+
+The first Sonnet pass remains independent. On a locally timed transcript the
+worker compares the protected cuts against each advertised brand. It can recover
+a trimmed model proposal when an explicit sponsor introduction and sales copy
+agree, or when a repeated brand, referral, commercial membership and price
+corroborate each other. It checks short partner directory pitches separately
+so host thanks can stay in the episode. The original review vetoes constrain
+these additions.
+
+The coverage check records covered, partial, missing, mention_only or not_found
+for each listed sponsor in model_info.production_review.sponsor_coverage.
+These are transcript matches, not proof that all ads aired or were removed.
+Repeated mentions spanning at least 20 seconds can warrant a closer look.
+At most one follow-up request contains suspect sponsor hints and up to four
+excerpts with original ordinals. It uses the same model and local proxy within
+the original production deadline. An offer, URL, shared promo code or brand
+discussion alone cannot authorize recovery. The follow-up records its own
+usage and status. If it fails or times out the completed first pass survives.
+
+The comparison CLI uses descriptions when supplied and saved hints otherwise.
+Pinned historical reviews can replay local rules without network access.
+A cached targeted answer requires the same excerpt and hint digest. An
+uncached recovery status means a follow-up could not be replayed offline.
+Run without a pinned fingerprint and with --run to request a fresh review.
+
 ## Production full-transcript review
 
 Set `ADNIHILATOR_PRODUCTION_REVIEW=sonnet` on the worker to use the conservative
@@ -533,7 +564,7 @@ validation errors, or an unsafe timeline. No cut can exceed 600 seconds and
 the total cannot exceed a third of the recording. A valid empty plan keeps
 the whole recording. Successful review replaces the baseline plan, including
 where the two disagree. The same refinement and veto semantics apply as in
-shadow protection version 7. Already protected intervals bypass further snapping.
+shadow protection version 9. Already protected intervals bypass further snapping.
 
 The worker reports `sonnet` as the completion source on success. The local
 detection artifact contains the chosen spans, original detector name and a

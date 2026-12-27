@@ -2568,6 +2568,9 @@ range. If you cannot find any clear ad copy, return an empty list."""
                     f"{before_total:.0f}s->{after_total:.0f}s"
                 )
 
+            from .sponsor_review import hints
+
+            offers = hints(sponsor_info.sponsors)
             review_info = None
             if (
                 os.getenv("ADNIHILATOR_PRODUCTION_REVIEW") == "sonnet"
@@ -2580,6 +2583,7 @@ range. If you cannot find any clear ad copy, return an empty list."""
                 ad_spans, review_info = select_cuts(
                     segments, duration, ad_spans,
                     review_vetoes if detection_source == "parallel" else [],
+                    offers=offers,
                 )
 
             # Transcript upload/index failures cannot invalidate successful ad-free audio.
@@ -2606,6 +2610,8 @@ range. If you cannot find any clear ad copy, return an empty list."""
                     model_info["review_confidence"] = review_confidence
                     model_info["held_keyword_cuts"] = held_cuts
                     model_info["review_vetoes"] = [[s.start, s.end] for s in review_vetoes]
+                if offers:
+                    model_info["sponsor_hints"] = offers
                 if review_info is not None:
                     model_info["production_review"] = review_info
                 # Store raw Gemini candidates for debugging (before validation)
