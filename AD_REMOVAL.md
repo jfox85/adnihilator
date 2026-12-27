@@ -388,7 +388,7 @@ the same model response and applies existing cut refinement. As in normal
 refinement, reviewer vetoes constrain extensions and joins. They do not
 automatically reject an overlapping model proposal.
 
-Protection version 6 applies English cues for mixed opening lines, returns to
+Protection version 7 applies English cues for mixed opening lines, returns to
 the show and repeated sponsor URLs. In membership and listener appeals it
 keeps only clusters of complete lines near an explicit price, trial, coupon
 or ad-free offer. Cuts start at the first offer and stop before surveys.
@@ -414,7 +414,12 @@ proposal when the transcript provides supporting evidence.
   matching spoken domain. A named invitation to join through a host link
   must match the opening product, discounted path and repeated destination.
   A spoken discount can precede a short membership guarantee when the
-  sponsor is credited and the host repeats the link.
+  sponsor is credited and the host repeats the link. Spoken spaces may
+  differ between repetitions. The host and product path must each match.
+- When a price, discount and destination occupy consecutive lines, the
+  same discount and URL must repeat and the product must match its credit.
+  A preceding sponsor needs a separate matching credit and repeated offer.
+  A split credit can start on the last word of the preceding read.
 - An opening invitation to try a named app matches a download and enrollment
   request at the brand's domain. A spelled-out closing link can differ by
   one omitted vowel if the campaign path also matches.
@@ -426,9 +431,14 @@ points and spending requirement and links to the issuer. Only a short
 spoken path can extend that cut. A new sponsor credit after a membership
 starts a separate check for that advertiser's closing offer. A later line
 can start before the opening credit due to overlapping transcript timings.
-Interior overlaps still provide evidence in transcript order. Cuts stay
-inside the refined proposal and the rewards rule protects any overlap
-with the previous line.
+Interior overlaps still provide evidence in transcript order. The rewards
+rule protects any overlap with the previous line.
+
+One narrow exception can extend the refined membership cut. If a third
+copy of the same link starts the next line within a second and a clear
+restart follows, word timestamps can remove just that link. The extension
+is capped at five seconds and respects review vetoes. Missing or inconsistent
+word timing leaves the return line alone.
 
 Evidence stops at a new sponsor, a long gap, a return, a survey or signs of a
 podcast membership such as "our membership" or an ad-free feed. Earlier
@@ -442,6 +452,12 @@ the appeal, leaving any intervening discussion alone. After a repeated URL it
 follows short, contiguous lines of offer details, legal copy, sponsor thanks
 and restatements of the same destination. It stops at the first uncertain line,
 survey or return to the show. One brief reminder can bridge to confirmed copy.
+
+A credited free guide or sample offer with a repeated matching destination
+can end before a separate partner deals link. The deals link needs its own
+explicit promo-code and partner-support language. Keep neutral thanks between
+the two cuts. For mixed lines, aligned word times can preserve the end of
+the preceding conversation and a thank-you spanning two lines.
 
 These comparisons never enter the audio
 pipeline. Older cached decisions are reprocessed in memory from their model
@@ -502,7 +518,7 @@ validation errors, or an unsafe timeline. No cut can exceed 600 seconds and
 the total cannot exceed a third of the recording. A valid empty plan keeps
 the whole recording. Successful review replaces the baseline plan, including
 where the two disagree. The same refinement and veto semantics apply as in
-shadow protection version 6. Already protected intervals bypass further snapping.
+shadow protection version 7. Already protected intervals bypass further snapping.
 
 The worker reports `sonnet` as the completion source on success. The local
 detection artifact contains the chosen spans, original detector name and a
