@@ -16,7 +16,7 @@ import httpx
 
 from adnihilator.ad_keywords import find_ad_candidates
 from adnihilator.ad_llm import create_llm_client, OpenAIClient
-from adnihilator.ad_timestamps import extract_ad_timestamps
+from adnihilator.ad_timestamps import extract_ad_timestamps, timestamp_spans
 from adnihilator.chapters import remap_description_timestamps
 from adnihilator.audio import get_duration
 from adnihilator.config import load_config
@@ -2025,24 +2025,10 @@ range. If you cannot find any clear ad copy, return an empty list."""
                 print(f"    Found {len(sponsor_info.sponsors)} sponsors via {sponsor_info.extraction_method}")
 
             # TIER 1: Check for ad timestamps in description (FREE)
-            ad_timestamps = extract_ad_timestamps(job.description or "")
-            high_confidence_timestamps = [t for t in ad_timestamps if t.confidence >= 0.85]
-
-            if high_confidence_timestamps:
-                print(f"  Found {len(high_confidence_timestamps)} high-confidence ad timestamps in description")
+            ad_spans = timestamp_spans(extract_ad_timestamps(job.description or ""))
+            if ad_spans:
+                print(f"  Found {len(ad_spans)} high-confidence ad timestamps in description")
                 detection_source = "timestamps"
-
-                # Convert timestamps to AdSpan format
-                ad_spans = [
-                    AdSpan(
-                        start=t.start,
-                        end=t.end,
-                        confidence=t.confidence,
-                        reason=f"From description: {t.label or 'Ad'} ({t.extraction_method})",
-                        candidate_indices=[],
-                    )
-                    for t in high_confidence_timestamps
-                ]
 
                 # Download audio for splicing (still need it)
                 print("  Downloading audio...")
@@ -2057,7 +2043,7 @@ range. If you cannot find any clear ad copy, return an empty list."""
                 # Description times describe a specific edit of the episode. If
                 # they reach past this audio, it isn't that edit (e.g. different
                 # dynamic ads), so cutting by them could remove real content.
-                latest = max(t.end for t in high_confidence_timestamps)
+                latest = max(t.end for t in ad_spans)
                 if latest > duration:
                     raise DetectionSafetyError(
                         f"Description timestamps reach {latest:.0f}s but audio is {duration:.0f}s; "

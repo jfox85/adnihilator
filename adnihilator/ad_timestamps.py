@@ -16,7 +16,21 @@ import html
 import re
 from typing import Optional
 
-from .models import AdTimestamp
+from .models import AdSpan, AdTimestamp
+
+
+def timestamp_spans(timestamps: list[AdTimestamp]) -> list[AdSpan]:
+    """Select the description cuts that take precedence over transcript review."""
+    return [
+        AdSpan(
+            start=t.start,
+            end=t.end,
+            confidence=t.confidence,
+            reason=f"From description: {t.label or 'Ad'} ({t.extraction_method})",
+        )
+        for t in timestamps
+        if t.confidence >= 0.85
+    ]
 
 
 def extract_ad_timestamps(description: str) -> list[AdTimestamp]:

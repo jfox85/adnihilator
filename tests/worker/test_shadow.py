@@ -1,5 +1,6 @@
 """Exercise the independent transcript reviewer with synthetic local fixtures."""
 
+import hashlib
 import json
 import sys
 import threading
@@ -9,7 +10,8 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from scripts.compare_shadow import main, metrics
+from adnihilator.models import DetectionResult
+from scripts.compare_shadow import main, metrics, reviewed_windows, timestamp_plan
 from worker import shadow
 
 
@@ -172,8 +174,6 @@ class TestShadow:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         """No implicit network. Explicit empty decisions count toward recall."""
-        import hashlib
-
         cases = tmp_path / "labels.json"
         segments = json.loads(artifact.read_text())["segments"]
         digest = hashlib.sha256(json.dumps(segments, sort_keys=True).encode()).hexdigest()
@@ -205,6 +205,100 @@ class TestShadow:
         assert summary["shadow"]["recall"] == 0
         assert summary["shadow"]["precision"] is None
         assert summary["usage"]["list_usd"] == 0.003
+
+    @pytest.mark.parametrize("end", [20, 40])
+    def test_static_replay(
+        self,
+        artifact: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        end: int,
+    ) -> None:
+        """Skip inference even on a mismatched edit. Static cuts never snap to speech."""
+        cases = tmp_path / "labels.json"
+        descriptions = tmp_path / "descriptions.json"
+        data = json.loads(artifact.read_text())
+        data["model_info"]["cut_refinement"] = 1
+        artifact.write_text(json.dumps(data))
+        digest = hashlib.sha256(json.dumps(data["segments"], sort_keys=True).encode()).hexdigest()
+        cases.write_text(
+            json.dumps(
+                [
+                    {
+                        "artifact": "show/episode.json",
+                        "segments_sha256": digest,
+                        "remove": [[1, 1]],
+                        "keep": [[2, 2]],
+                    }
+                ]
+            )
+        )
+        descriptions.write_text(json.dumps({"episode": f"(00:10) – Sponsors\n(00:{end}) – Topic"}))
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "compare",
+                str(tmp_path / "artifacts"),
+                "--cases",
+                str(cases),
+                "--descriptions",
+                str(descriptions),
+                "--run",
+                "--replay-v2",
+            ],
+        )
+        with patch("scripts.compare_shadow.compare") as compare:
+            if end > 30:
+                with pytest.raises(SystemExit):
+                    main()
+            else:
+                main()
+            compare.assert_not_called()
+        item, totals = map(json.loads, capsys.readouterr().out.splitlines())
+        assert totals["usage"] == {}
+        if end > 30:
+            assert totals["failed"] == 1
+        else:
+            assert item["source"] == "timestamps"
+            assert item["baseline"] == item["shadow"] == item["conservative"]
+            assert item["baseline"]["removed_ad_s"] == 9
+            assert item["baseline"]["lost_show_s"] == 0
+            assert item["baseline"]["unclassified_s"] == 1
+
+    def test_replay_labels(self, artifact: Path) -> None:
+        """Keep a mixed line's individual labels and ignore uncertain chapters."""
+        data = json.loads(artifact.read_text())
+        data["segments"][0]["words"] = [
+            {"word": "intro", "start": 0, "end": 4, "probability": 1},
+            {"word": "offer", "start": 4, "end": 9, "probability": 1},
+        ]
+        result = DetectionResult.model_validate(data)
+        case = {"keep": [], "remove": [], "tokens": [["keep", 0, 0, 0], ["remove", 0, 1, 1]]}
+        assert reviewed_windows(result, case, "remove") == [(4, 9)]
+        assert reviewed_windows(result, case, "keep") == [(0, 4)]
+        assert timestamp_plan(result, "(00:00) – Introduction\n(00:10) – Sponsors") is None
+        result.model_info["detection_source"] = "timestamps"
+        assert timestamp_plan(result, None) == [(0, 5)]
+
+    def test_pinned_review(self, artifact: Path, tmp_path: Path) -> None:
+        """An older prompt needs both the pinned sidecar and the same transcript."""
+        with patch("httpx.post", return_value=reply('{"ads":[]}')) as post:
+            saved = shadow.compare(artifact, tmp_path)
+            with patch.object(shadow, "PROMPT", "changed"):
+                args = {"cached_only": True, "pinned_fingerprint": saved["fingerprint"]}
+                assert (
+                    shadow.compare(
+                        artifact, tmp_path, expected_digest=saved["segments_sha256"], **args
+                    )
+                    == saved
+                )
+                with pytest.raises(ValueError):
+                    shadow.compare(artifact, tmp_path, expected_digest="wrong", **args)
+                with pytest.raises(ValueError):
+                    shadow.compare(artifact, tmp_path, pinned_fingerprint=saved["fingerprint"])
+            post.assert_called_once()
 
     def test_overlap(self) -> None:
         """Count each instant once and keep unclassified time visible."""
@@ -243,10 +337,10 @@ class TestConservative:
         post.assert_called_once()
         assert record["shadow"] == [[0, 29.15]]
         assert record["conservative"] == expected
-        assert record["protection_version"] == 5
+        assert record["protection_version"] == 6
         assert json.loads(artifact.read_text()) == data
 
-    @pytest.mark.parametrize("version", [None, 1, 2, 3, 4])
+    @pytest.mark.parametrize("version", [None, 1, 2, 3, 4, 5])
     def test_replay_legacy_decision(
         self, artifact: Path, tmp_path: Path, version: int | None
     ) -> None:
@@ -641,6 +735,78 @@ class TestConservative:
             "Explore the trails.",
             "Try Red Fox and use the code",
             f"SPRING for 20 off your membership at {domain} dot com",
+        ]
+        assert self._plan(artifact, lines) == expected
+
+    @pytest.mark.parametrize(
+        "bridge,confirmed",
+        [
+            (
+                "The annual membership comes with a 30-day risk-free guarantee, so there's no reason not to try it.",
+                True,
+            ),
+            ("Your membership includes a 14-day money-back guarantee.", True),
+            ("The membership comes with a 30-day risk-free guarantee. Back to our show.", False),
+            ("Our membership includes a 14-day money-back guarantee.", False),
+            ("Here's what I think of those guarantees.", False),
+        ],
+    )
+    def test_referral_guarantee(self, artifact: Path, bridge: str, confirmed: bool) -> None:
+        """Only a bounded guarantee can bridge a spoken discount and repeated host URL."""
+        lines = [
+            "Sponsored by Pine Box.",
+            "The membership includes delivery.",
+            "Check out Pine Box at my site.com/slash pine box and get twenty dollars off.",
+            bridge,
+            "That's my site.com/slash pine box.",
+        ]
+        assert self._plan(artifact, lines) == ([[0, 15]] if confirmed else [])
+
+    @pytest.mark.parametrize(
+        "opening,product,closing,expected",
+        [
+            ("Pine Box delivers.", "Pine Box", "radio.com/pine box", [[0, 12]]),
+            ("Pine Box delivers.", "Oak", "radio.com/pine box", [[6, 12]]),
+            ("Oak delivers.", "Pine Box", "radio.com/pine box", [[6, 12]]),
+            ("Pine Box delivers.", "Pine Box", "radio.com/join", [[6, 12]]),
+            ("Pine Box delivers.", "Pine Box", "other.com/pine box", [[6, 12]]),
+        ],
+    )
+    def test_named_invitation(
+        self, artifact: Path, opening: str, product: str, closing: str, expected: list[list[float]]
+    ) -> None:
+        """Require a matching opening, product, path, discount and repeated destination."""
+        lines = [
+            opening,
+            "Membership includes delivery.",
+            f"Join {product} with my link at radio.com slash Pine Box for 30% off.",
+            f"That's {closing}.",
+        ]
+        assert self._plan(artifact, lines) == expected
+
+    @pytest.mark.parametrize(
+        "issuer,terms,expected",
+        [
+            ("pinebank", "Terms apply.", [[0, 24]]),
+            ("oakbank", "Terms apply.", [[6, 18]]),
+            ("bank", "Terms apply.", [[6, 18]]),
+            ("pinebank", "Back to our show.", [[6, 15]]),
+        ],
+    )
+    def test_card_membership(
+        self, artifact: Path, issuer: str, terms: str, expected: list[list[float]]
+    ) -> None:
+        """Require card spend, terms and the same issuer. Stop at the spoken path."""
+        lines = [
+            "Enjoy complimentary access to the Pine Bank lounges",
+            "and a welcome offer of 40,000 points",
+            "after you spend $500 on the card",
+            "within your first three months of membership.",
+            "Pine Bank.",
+            terms,
+            f"Learn more at {issuer}.com.",
+            "Slash business dash gold.",
+            "I have a different take on this.",
         ]
         assert self._plan(artifact, lines) == expected
 

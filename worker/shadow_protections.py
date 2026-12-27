@@ -7,7 +7,7 @@ from adnihilator.cut_refinement import refine_cuts
 from adnihilator.models import AdSpan, DetectionResult, TranscriptSegment
 from adnihilator.splice import plan_cuts
 
-VERSION = 5
+VERSION = 6
 Plan = list[tuple[float, float]]
 HOUSE = re.compile(
     r"\b(?:club|our members|patreon|ad.free versions?|listener survey|support us|"
@@ -61,13 +61,28 @@ REFERRAL = re.compile(
     r"([a-z0-9-]+(?: [a-z0-9-]+){0,3}?) to (?:get|save|take)\b",
     re.IGNORECASE,
 )
+# Require the named invitation and the host's path to identify the same product.
+JOIN_LINK = re.compile(
+    rf"^join ([a-z0-9-]+(?: [a-z0-9-]+){{0,3}}) with (?:my|our) link at "
+    rf"((?:[a-z0-9-]+ ){{0,3}}{DOMAIN}){SLASH}\1 for ",
+    re.IGNORECASE,
+)
+GUARANTEE = re.compile(
+    r"^(?:the |your )?(?:annual |monthly )?membership (?:comes with|includes) "
+    r"a \d+[- ]day (?:risk[- ]free|money[- ]back) guarantee"
+    r"(?:,? so there['’]s no reason not to try it)?[.!]?$",
+    re.IGNORECASE,
+)
 # With a named sponsor, the offer may precede the URL or follow its path.
 CREDITED_LINK = re.compile(
     rf"\b(?:go to|visit|head to|at) ((?:[a-z0-9-]+ ){{0,3}}{DOMAIN}){SLASH}"
-    r"([a-z0-9-]+(?: [a-z0-9-]+){0,3}?)(?= for | to |[.!]?$)",
+    r"([a-z0-9-]+(?: [a-z0-9-]+){0,3}?)(?= for | to | and get |[.!]?$)",
     re.IGNORECASE,
 )
-DISCOUNT = r"(?:\$\d+|\d+(?:%| percent)) off"
+DISCOUNT = (
+    r"(?:\$\d+|\d+(?:%| percent)|"
+    r"(?:five|ten|fifteen|twenty|twenty[- ]five|thirty|forty|fifty) (?:dollars|percent)) off"
+)
 REFERRAL_COPY = re.compile(
     r"^(?:(?:so )?sign up\b|(?:it['’]s )?only through (?:my|our) link\b|"
     r"(?:but )?hurry,? (?:the )?(?:sale|offer) ends\b|"
@@ -167,12 +182,20 @@ def _referral_end(
     """Require a named product, discounted referral and repeated host path."""
     for i in range(appeal, len(rows)):
         text = rows[i].text
-        link = REFERRAL.search(text)
-        if not link and brand:
-            link = CREDITED_LINK.search(text)
-        if not link or not re.search(rf"{DISCOUNT}\b", text, re.IGNORECASE):
+        if not re.search(rf"(?<!\w){DISCOUNT}\b", text, re.IGNORECASE):
             continue
-        domain, product = link.groups()
+        invitation = JOIN_LINK.match(text.strip())
+        if invitation:
+            product, domain = invitation.groups()
+            if re.search(r"\b(?:our|podcast|show|memberships?|support)\b", product, re.IGNORECASE):
+                continue
+        else:
+            link = REFERRAL.search(text)
+            if not link and brand:
+                link = CREDITED_LINK.search(text)
+            if not link:
+                continue
+            domain, product = link.groups()
         if product.lower() in {"join", "membership", "subscribe", "support", "members"}:
             continue
         if brand:
@@ -192,7 +215,11 @@ def _referral_end(
         )
         end = None
         for row in rows[i + 1 :]:
-            if row.end - rows[i].end > 15 or len(row.text.split()) > 15:
+            if row.end - rows[i].end > 15:
+                break
+            if brand and GUARANTEE.fullmatch(row.text.strip()):
+                continue
+            if len(row.text.split()) > 15:
                 break
             if tail.fullmatch(row.text.strip()):
                 end = row.end
@@ -514,17 +541,61 @@ def _discussion_offer(rows: list[TranscriptSegment]) -> tuple[float, float] | No
     return (link.start, end) if end > link.end else None
 
 
-def _reward_end(rows: list[TranscriptSegment], appeal: int) -> float | None:
-    """Recognize commercial rewards language only with sales and legal copy."""
+def _card_offer_end(rows: list[TranscriptSegment], appeal: int) -> float | None:
+    """Bound an introductory card offer by a disclaimer and the issuer's URL."""
+    if appeal > 4 or not re.match(
+        r"^enjoy complimentary access\b", rows[0].text.strip(), re.IGNORECASE
+    ):
+        return None
+    opening = " ".join(row.text.strip() for row in rows[: appeal + 1])
     if not re.search(
-        r"\b(?:membership rewards|rewards program.{0,90}membership in)\b",
-        rows[appeal].text,
+        r"\bwelcome offer of [\d,]+ points after you spend \$[\d,]+ .{0,60}\bcard "
+        r"within your first \w+ months of membership[.!]?$",
+        opening,
         re.IGNORECASE,
     ):
         return None
+    for i in range(appeal + 2, min(appeal + 6, len(rows))):
+        if not re.fullmatch(r"terms apply[.!]?", rows[i - 1].text.strip(), re.IGNORECASE):
+            continue
+        link = re.fullmatch(rf"learn more at ({DOMAIN})[.!]?", rows[i].text.strip(), re.IGNORECASE)
+        if not link:
+            return None
+        issuer = re.split(r"\.| dot ", link[1].lower())[0].replace("-", "")
+        # The issuer must recur as whole words in the opening and card name.
+        name = re.split(r"[ .!-]+", rows[appeal + 1].text.strip().lower())
+        if len(issuer) < 4 or not any(
+            "".join(name[:n]) == issuer
+            and re.search(rf"\b{re.escape(' '.join(name[:n]))}\b", opening, re.IGNORECASE)
+            for n in range(1, min(len(name), 4) + 1)
+        ):
+            return None
+        if i + 1 < len(rows) and re.fullmatch(
+            r"slash [a-z0-9]+(?: dash [a-z0-9]+){0,2}[.!]?", rows[i + 1].text.strip(), re.IGNORECASE
+        ):
+            i += 1
+        return rows[i].end
+    return None
+
+
+def _reward_end(rows: list[TranscriptSegment], appeal: int) -> float | None:
+    """Recognize commercial rewards language only with sales and legal copy."""
+    reward = re.search(
+        r"\b(?:membership rewards|rewards program.{0,90}membership in)\b",
+        rows[appeal].text,
+        re.IGNORECASE,
+    )
+    if not reward:
+        # A later spot after silence must neither validate nor invalidate the card read.
+        stop = next(
+            (i for i, (a, b) in enumerate(pairwise(rows), 1) if b.start - a.end > 3),
+            len(rows),
+        )
+        if stop <= appeal:
+            return None
+        rows = rows[:stop]
     if (
         rows[-1].end - rows[0].start > 120
-        or (appeal > 2 and not SPONSOR.match(rows[0].text.strip()))
         or any(b.start - a.end > 3 for a, b in pairwise(rows))
         or any(
             HOUSE.search(row.text)
@@ -534,6 +605,10 @@ def _reward_end(rows: list[TranscriptSegment], appeal: int) -> float | None:
             for i, row in enumerate(rows)
         )
     ):
+        return None
+    if not reward:
+        return _card_offer_end(rows, appeal)
+    if appeal > 2 and not SPONSOR.match(rows[0].text.strip()):
         return None
     linked = False
     for i in range(appeal, min(len(rows), appeal + 8)):
