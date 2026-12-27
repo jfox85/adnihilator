@@ -337,10 +337,10 @@ class TestConservative:
         post.assert_called_once()
         assert record["shadow"] == [[0, 29.15]]
         assert record["conservative"] == expected
-        assert record["protection_version"] == 6
+        assert record["protection_version"] == 7
         assert json.loads(artifact.read_text()) == data
 
-    @pytest.mark.parametrize("version", [None, 1, 2, 3, 4, 5])
+    @pytest.mark.parametrize("version", [None, 1, 2, 3, 4, 5, 6])
     def test_replay_legacy_decision(
         self, artifact: Path, tmp_path: Path, version: int | None
     ) -> None:
@@ -882,6 +882,183 @@ class TestConservative:
         with patch("httpx.post", return_value=reply('{"ads":[{"first":1,"last":4}]}')):
             record = shadow.compare(artifact, artifact.parent / "out")
         assert record["conservative"] == [[6, 19]]
+
+    @pytest.mark.parametrize(
+        "closing,confirmed",
+        [
+            ("That's radio show.com slash Pine Box.", True),
+            ("RadioShow.com/slash pine box.", True),
+            ("Other show.com slash Pine Box.", False),
+            ("RadioShow.com slash pine box plus.", False),
+            ("RadioShow.com slash pine-box.", False),
+            ("Radio show.com slash join.", False),
+        ],
+    )
+    def test_spaced_referral(self, artifact: Path, closing: str, confirmed: bool) -> None:
+        """Spoken spaces can differ on each side of the slash, but both parts must match."""
+        lines = [
+            "Sponsored by Pine Box.",
+            "Delivery is included.",
+            "Membership costs $5.",
+            "Join PineBox at RadioShow.com slash PineBox for $20 off.",
+            closing,
+        ]
+        assert self._plan(artifact, lines) == ([[0, 15]] if confirmed else [[6, 15]])
+
+    @pytest.mark.parametrize(
+        "closing,expected",
+        [
+            ("radio.com/pine that's 15 off at radio.com/pine", [[0, 21]]),
+            ("radio.com/pine that's 15 off at radio.com/oak", [[0, 9]]),
+            ("radio.com/pine that's 15 off at other.com/pine", [[0, 9]]),
+            ("radio.com/pine that's 10 off at radio.com/pine", [[0, 9]]),
+            ("radio.com/oak that's 15 off at radio.com/oak", [[0, 9]]),
+        ],
+    )
+    def test_adjacent_split_credits(
+        self, artifact: Path, closing: str, expected: list[list[float]]
+    ) -> None:
+        """Both advertisers need independent evidence even when a credit straddles lines."""
+        lines = [
+            "Sponsored by Maple",
+            "Shop at radio.com/maple and get 20 off",
+            "that's 20 off at radio.com/maple this",
+            "episode is brought to you by Pine",
+            "Plans start at $10 a month",
+            "Listeners get 15 off any annual membership at",
+            closing,
+        ]
+        assert self._plan(artifact, lines) == expected
+        if expected == [[0, 21]]:
+            lines[0] = "An unrelated discussion."
+            assert self._plan(artifact, lines) == [[9, 21]]
+
+    @pytest.mark.parametrize(
+        "veto,restart,expected_end",
+        [([], "okay", 13), ([[12, 13]], "okay", 12), ([], "was", 12)],
+    )
+    def test_repeated_url_before_return(
+        self, artifact: Path, veto: list[list[int]], restart: str, expected_end: int
+    ) -> None:
+        """Only the aligned repeated URL can be taken from a mixed return line."""
+        data = json.loads(artifact.read_bytes())
+        data["model_info"]["review_vetoes"] = veto
+        data["segments"] = [
+            {"index": i, "start": i * 3, "end": i * 3 + 3, "text": text}
+            for i, text in enumerate(
+                [
+                    "Sponsored by Pine",
+                    "Only $5 a month",
+                    "Get 15 off an annual membership at",
+                    "radio.com/pine that's 15 off at radio.com/pine",
+                    f"radio.com/pine {restart} we are back",
+                ]
+            )
+        ]
+        data["segments"][-1]["words"] = [
+            {"word": "radio.com/pine", "start": 12, "end": 13, "probability": 1},
+            {"word": restart, "start": 13, "end": 14, "probability": 1},
+        ]
+        artifact.write_text(json.dumps(data))
+        with patch("httpx.post", return_value=reply('{"ads":[{"first":0,"last":3}]}')):
+            result = shadow.compare(artifact, artifact.parent / "out")
+        assert result["conservative"] == [[0, expected_end]]
+
+    @pytest.mark.parametrize(
+        "offer,expected_end",
+        [
+            (
+                [
+                    "Get a free guide at pine.com/show.",
+                    "The guide is free at pine.com slash show.com slash show.",
+                ],
+                9,
+            ),
+            (["Get a free guide at pine.com/show.", "The guide is free at pine.com/other."], 0),
+            (
+                [
+                    "Get a free sample pack at radio.com/pine.",
+                    "Find your favorite Pine flavor.",
+                    "That's radio.com/pine.",
+                ],
+                12,
+            ),
+            (
+                [
+                    "Get a free sample pack at radio.com/pine.",
+                    "I like apple.",
+                    "That's radio.com/pine.",
+                ],
+                0,
+            ),
+            (
+                [
+                    "Get a free sample pack at radio.com/oak.",
+                    "Find your favorite Pine flavor.",
+                    "That's radio.com/oak.",
+                ],
+                0,
+            ),
+        ],
+    )
+    def test_read_before_partner_directory(
+        self, artifact: Path, offer: list[str], expected_end: int
+    ) -> None:
+        """The closing appeal cannot swallow a commercial or the host's thank-you."""
+        lines = [
+            "Sponsored by Pine.",
+            *offer,
+            "Thank you for being here today.",
+            "You can find the promo codes from our partners at radio.com/deals.",
+            "These are brands I love and use, so please consider supporting those who support us.",
+        ]
+        plan = self._plan(artifact, lines)
+        if expected_end:
+            assert plan == [[0, expected_end], [expected_end + 3, expected_end + 9]]
+        else:
+            assert plan == []
+
+    def test_mixed_partner_boundaries(self, artifact: Path) -> None:
+        """Keep the end of a sentence and a neutral thank-you between pitches."""
+        data = json.loads(artifact.read_text())
+        lines = [
+            "than it seems at first this episode is brought to you by Pine",
+            "Get a free sample with every purchase today",
+            "Visit pine.com for details thank you so much",
+            "for being here today you can find promo codes from our partners",
+            "at radio.com/deals",
+        ]
+        data["duration"] = 50
+        data["segments"] = []
+        for i, text in enumerate(lines):
+            words = [
+                {
+                    "word": word,
+                    "start": i * 10 + j / 2,
+                    "end": i * 10 + (j + 1) / 2,
+                    "probability": 1,
+                }
+                for j, word in enumerate(text.split())
+            ]
+            data["segments"].append(
+                {"index": i, "start": i * 10, "end": (i + 1) * 10, "text": text, "words": words}
+            )
+        artifact.write_text(json.dumps(data))
+        with patch("httpx.post", return_value=reply('{"ads":[{"first":0,"last":4}]}')):
+            result = shadow.compare(artifact, artifact.parent / "out")
+        assert result["conservative"] == [[2.5, 22], [32, 50]]
+
+    def test_legal_copy_after_repeated_link(self, artifact: Path) -> None:
+        """Stop at a complete insurance disclaimer, before editorial analysis."""
+        lines = [
+            "Sponsored by Pine.",
+            "Go to pine.com/show.",
+            "That's pine.com/show.",
+            "Policies issued by Green Insurance Company.",
+            "Prices subject to underwriting and health questions.",
+            "Prices subject to underwriting can be a problem for our guest.",
+        ]
+        assert self._plan(artifact, lines) == [[0, 15]]
 
     @staticmethod
     def _plan(

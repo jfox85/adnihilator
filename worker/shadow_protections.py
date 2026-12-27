@@ -7,7 +7,7 @@ from adnihilator.cut_refinement import refine_cuts
 from adnihilator.models import AdSpan, DetectionResult, TranscriptSegment
 from adnihilator.splice import plan_cuts
 
-VERSION = 6
+VERSION = 7
 Plan = list[tuple[float, float]]
 HOUSE = re.compile(
     r"\b(?:club|our members|patreon|ad.free versions?|listener survey|support us|"
@@ -163,6 +163,12 @@ def _after_url(rows: list[TranscriptSegment], index: int, domains: set[str]) -> 
         if (
             OFFER_COPY.match(text)
             or LEGAL_COPY.match(text)
+            or re.fullmatch(
+                r"(?:policies issued by [a-z ]{1,60}insurance company(?:, not available in certain states)?|"
+                r"prices subject to underwriting(?: and health questions)?)[.!]?",
+                text,
+                re.IGNORECASE,
+            )
             or _repeat_link(text, domains)
             or repeated_path
         ):
@@ -174,6 +180,21 @@ def _after_url(rows: list[TranscriptSegment], index: int, domains: set[str]) -> 
         else:
             break
     return end
+
+
+# ASR can join or separate words independently on each repetition. Never
+# collapse the slash, change a hyphen, or compare just the last domain word.
+DESTINATION = rf"((?:[a-z0-9-]+ ){{0,3}}{DOMAIN}){SLASH}([a-z0-9-]+(?: [a-z0-9-]+){{0,3}})"
+REPEATED_DESTINATION = re.compile(
+    rf"(?:that['’]s (?:{DISCOUNT} at )?)?{DESTINATION}[.!]?", re.IGNORECASE
+)
+
+
+def _destination(host: str, path: str) -> tuple[str, str]:
+    return (
+        host.lower().replace(" dot ", ".").replace(" ", ""),
+        path.lower().replace(" ", ""),
+    )
 
 
 def _referral_end(
@@ -209,10 +230,7 @@ def _referral_end(
             continue
         # Check both the host and the product slug. Other links on the same
         # podcast domain often lead to the show's own subscription page.
-        tail = re.compile(
-            rf"(?:that['’]s (?:{DISCOUNT} at )?)?{re.escape(domain)}{SLASH}{re.escape(product)}[.!]?",
-            re.IGNORECASE,
-        )
+        target = _destination(domain, product)
         end = None
         for row in rows[i + 1 :]:
             if row.end - rows[i].end > 15:
@@ -221,7 +239,8 @@ def _referral_end(
                 continue
             if len(row.text.split()) > 15:
                 break
-            if tail.fullmatch(row.text.strip()):
+            repeat = REPEATED_DESTINATION.fullmatch(row.text.strip())
+            if repeat and _destination(*repeat.groups()) == target:
                 end = row.end
             elif not REFERRAL_COPY.match(row.text.strip()):
                 break
@@ -391,7 +410,77 @@ def _credited_end(rows: list[TranscriptSegment], appeal: int, brand: str) -> flo
     return None
 
 
-def _sponsor_end(block: list[TranscriptSegment], appeal: int) -> float | None:
+def _partner_directory(block: list[TranscriptSegment], appeal: int) -> bool:
+    """Require an explicit discount directory and a partner appeal, not listener support."""
+    if appeal < 2 or not SPONSOR.match(block[0].text.strip()):
+        return False
+    directory, request = block[appeal - 1 : appeal + 1]
+    return bool(
+        request.end - directory.start <= 20
+        and request.start - directory.end <= 1
+        and re.fullmatch(
+            rf"you can find .{{0,45}}promo codes.{{0,40}}partners at "
+            rf"(?:[a-z0-9-]+ ){{0,3}}{DOMAIN}{SLASH}(?:deals|offers|discounts)[.!]?",
+            directory.text.strip(),
+            re.IGNORECASE,
+        )
+        and re.fullmatch(
+            r"(?:these are|they['’]re) (?:all )?brands I (?:love|use)(?: and use)?,? "
+            r"so please consider supporting those who support us[.!]?",
+            request.text.strip(),
+            re.IGNORECASE,
+        )
+    )
+
+
+def _partner_close(rows: list[TranscriptSegment]) -> float | None:
+    """Confirm a free guide or sample before a separate partner directory pitch."""
+    credit = SPONSOR.match(rows[0].text.strip())
+    if not credit or len(rows) < 3:
+        return None
+    brand = rows[0].text.strip()[credit.end() :].strip(" .!").lower()
+    if not re.fullmatch(r"[a-z0-9-]+(?: [a-z0-9-]+){0,3}", brand):
+        return None
+    last = rows[-1].text.strip()
+    guide = re.fullmatch(
+        rf"(?:the |your )?guide is free (?:to you )?at ({DOMAIN}){SLASH}([a-z0-9-]+)"
+        rf"(?:\.com{SLASH}\2)?[.!]?",
+        last,
+        re.IGNORECASE,
+    )
+    if guide:
+        offer = rows[-2].text.lower()
+        link = re.search(rf"\bat ({DOMAIN}){SLASH}([a-z0-9-]+)[.!]?$", offer)
+        if (
+            link
+            and re.search(r"\bfree (?:business )?guide\b", offer)
+            and _destination(*link.groups()) == _destination(*guide.groups())
+            and _destination(*link.groups())[0].split(".")[0] == brand.replace(" ", "")
+        ):
+            return rows[-1].end
+    repeat = REPEATED_DESTINATION.fullmatch(last)
+    if not repeat:
+        return None
+    offer = rows[-3].text.lower()
+    link = re.search(rf"\bat {DESTINATION}[.!]?$", offer)
+    if (
+        link
+        and _destination(*link.groups()) == _destination(*repeat.groups())
+        and re.match(rf"{re.escape(brand)}\b", link[2])
+        and re.search(r"\bfree .{0,40}sample (?:pack|kit)\b", offer)
+        and re.fullmatch(
+            rf"find your favorite {re.escape(brand)} flavor(?: or share with a friend)?[.!]?",
+            rows[-2].text.strip(),
+            re.IGNORECASE,
+        )
+    ):
+        return rows[-1].end
+    return None
+
+
+def _sponsor_end(
+    block: list[TranscriptSegment], appeal: int, *, directory: bool = False
+) -> float | None:
     """Split a complete commercial off a later appeal only with evidence at both ends."""
     before = block[:appeal]
     if (
@@ -401,6 +490,22 @@ def _sponsor_end(block: list[TranscriptSegment], appeal: int) -> float | None:
         or any(y.start - x.end > 3 for x, y in pairwise(before))
     ):
         return None
+    if directory:
+        prefix = before[:-1]
+        if re.fullmatch(
+            r"thank you (?:so much )?for being here today[.!]?",
+            prefix[-1].text.strip(),
+            re.IGNORECASE,
+        ):
+            prefix = prefix[:-1]
+        if (
+            len(prefix) >= 3
+            and before[-1].start - prefix[-1].end <= 4
+            and not any(APPEAL.search(r.text) or SPONSOR.match(r.text) for r in prefix[1:])
+        ):
+            end = _partner_close(prefix)
+            if end is not None:
+                return end
     intro = any(SPONSOR.match(line.text.strip()) for line in before[:2])
     opening = {
         domain for line in before[:3] if CTA.search(line.text) for domain in _domains(line.text)
@@ -438,6 +543,51 @@ def _sponsor_end(block: list[TranscriptSegment], appeal: int) -> float | None:
     return None
 
 
+def _word_boundary(line: TranscriptSegment, prefix: str) -> tuple[float, float] | None:
+    """Find a boundary only if transcript text and timed tokens agree."""
+    target = prefix.lower().replace(" ", "")
+    text = ""
+    for word, nxt in pairwise(line.words or []):
+        if not line.start <= word.start <= word.end <= nxt.start <= line.end:
+            break
+        text += word.word.strip().lower()
+        if not target.startswith(text):
+            break
+        if target == text:
+            return word.end, nxt.start
+    return None
+
+
+def _partner_boundaries(rows: list[TranscriptSegment], start: float, end: float) -> Plan:
+    """Preserve speech on mixed lines bracketing a partner promotion."""
+    first = rows[0]
+    credit = re.search(
+        r"\bthis (?:episode|show|podcast) is (?:brought to you by|sponsored by)\b",
+        first.text,
+        re.IGNORECASE,
+    )
+    if not credit:
+        return [(start, end)]
+    prefix = first.text[: credit.start()]
+    if len(prefix.split()) >= 4 and not (URL.search(prefix) or SPONSOR.match(prefix)):
+        boundary = _word_boundary(first, prefix)
+        if boundary:
+            start = max(start, boundary[1])
+    # A neutral thank-you can straddle the last sponsor URL and the deals link.
+    for left, right in pairwise(rows[-4:]):
+        thanks = re.search(r"\bthank you(?: so much)?[,.]?$", left.text, re.IGNORECASE)
+        resume = re.match(
+            r"for being here today[.!]? (?=you can find .*promo codes)", right.text, re.IGNORECASE
+        )
+        if not thanks or not resume or right.start - left.end > 1:
+            continue
+        before = _word_boundary(left, left.text[: thanks.start()])
+        after = _word_boundary(right, resume[0])
+        if before and after and start < before[0] <= after[1] < end:
+            return [(start, before[0]), (after[1], end)]
+    return [(start, end)]
+
+
 def _trim(cuts: Plan, result: DetectionResult) -> Plan:
     """Preserve mixed opening lines and commentary after a return or repeated URL."""
     output = []
@@ -458,10 +608,15 @@ def _trim(cuts: Plan, result: DetectionResult) -> Plan:
                 continue
             domains = set(URL.findall(s.text.lower())) & set(URL.findall(rows[i - 1].text.lower()))
             if domains:
+                if i + 1 < len(rows) and _split_credit(s.text, rows[i + 1].text):
+                    continue
                 end = _after_url(rows, i, {d.replace(" dot ", ".") for d in domains})
                 break
-        if end - start >= 5:
-            output.append((start, end))
+        if any("promo codes" in row.text.lower() for row in rows[-4:]):
+            plan = _partner_boundaries(rows, start, end)
+        else:
+            plan = [(start, end)]
+        output.extend((a, b) for a, b in plan if b - a >= 5)
     return output
 
 
@@ -706,12 +861,123 @@ def _appeal_cuts(
                 cuts.extend(_offers(block[i:], upper))
                 break
         return cuts
-    split = _sponsor_end(block, appeal)
+    directory = _partner_directory(block, appeal)
+    split = _sponsor_end(block, appeal, directory=directory)
     if split is not None and lower < split <= upper:
         cuts.append((lower, split))
+        if directory and split <= block[appeal - 1].start:
+            cuts.append((block[appeal - 1].start, block[appeal].end))
         block = block[appeal:]
     cuts.extend(_offers(block, upper))
     return cuts
+
+
+def _split_credit(previous: str, current: str) -> bool:
+    return previous.lower().endswith(" this") and bool(
+        re.match(
+            r"^(?:episode|show|podcast) (?:is )?(?:sponsored by|brought to you by)\b",
+            current,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _credited_product(text: str, product: str) -> bool:
+    """Match a referral slug against the opening credit, even without punctuation."""
+    credit = SPONSOR.match(text.strip())
+    if not credit:
+        return False
+    name = text.strip()[credit.end() :].strip().lower()
+    return bool(
+        re.match(rf"{re.escape(product.lower())}(?:[.!?,]|$| (?:now|today|it|and)\b)", name)
+    )
+
+
+def _split_membership(
+    rows: list[TranscriptSegment],
+    appeal: int,
+    following: TranscriptSegment | None,
+    vetoes: list[AdSpan],
+) -> Plan:
+    """Resolve a split discount only with repeated terms, URL and advertiser credit."""
+    if (
+        appeal < 2
+        or appeal + 2 != len(rows)
+        or rows[-1].end - rows[0].start > 180
+        or any(b.start - a.end > 3 for a, b in pairwise(rows))
+        or any(HOUSE.search(r.text) or RETURN.search(r.text) or SURVEY.search(r.text) for r in rows)
+    ):
+        return []
+    offer = re.search(
+        r"\b(\d{1,2})%? off (?:any |an? |your )?(?:annual )?membership at$",
+        rows[appeal].text.strip(),
+        re.IGNORECASE,
+    )
+    if not offer:
+        return []
+    close = re.fullmatch(
+        rf"{DESTINATION}[.,]? that['’]s {offer[1]}%? off at \1{SLASH}\2[.!]?",
+        rows[-1].text.strip(),
+        re.IGNORECASE,
+    )
+    if not close or not PRICE.search(rows[appeal - 1].text):
+        return []
+    host, product = close.groups()
+    start = 0
+    for i in range(1, appeal):
+        if _split_credit(rows[i - 1].text, rows[i].text) or SPONSOR.match(rows[i].text.strip()):
+            start = i
+    credit = rows[start].text
+    if start and _split_credit(rows[start - 1].text, credit):
+        credit = "this " + credit
+    if not _credited_product(credit, product):
+        return []
+
+    if start >= 3 and _preceding_referral(rows[:start]):
+        start = 0
+    end = _closing_link_end(rows[-1].end, following, host, product, vetoes)
+    return [(rows[start].start, end)]
+
+
+def _preceding_referral(rows: list[TranscriptSegment]) -> bool:
+    """Require independent evidence for the advertiser before a split credit."""
+    prior = re.search(
+        rf"\bat {DESTINATION} and get (\d{{1,2}})%? off$", rows[-2].text, re.IGNORECASE
+    )
+    return bool(
+        prior
+        and _credited_product(rows[0].text, prior[2])
+        and re.fullmatch(
+            rf"(?:plus free shipping )?that['’]s {prior[3]}%? off (?:and free shipping )?"
+            rf"at {re.escape(prior[1])}{SLASH}{re.escape(prior[2])} this",
+            rows[-1].text,
+            re.IGNORECASE,
+        )
+        and not any(APPEAL.search(r.text) or SPONSOR.match(r.text) for r in rows[1:])
+    )
+
+
+def _closing_link_end(
+    end: float, following: TranscriptSegment | None, host: str, product: str, vetoes: list[AdSpan]
+) -> float:
+    """Use only a word-aligned repeated link before a clear return to the show."""
+    if not following or not following.words or not 0 <= following.start - end <= 1:
+        return end
+    link = re.match(
+        rf"({re.escape(host)}{SLASH}{re.escape(product)})[.,]? (?:okay|alright|all right)\b",
+        following.text.strip(),
+        re.IGNORECASE,
+    )
+    if not link:
+        return end
+    boundary = _word_boundary(following, link[1])
+    if (
+        boundary
+        and boundary[0] <= end + 5
+        and not any(v.start < boundary[0] and end < v.end for v in vetoes)
+    ):
+        return boundary[0]
+    return end
 
 
 def _membership_break(
@@ -784,6 +1050,12 @@ def conservative_cuts(result: DetectionResult, proposals: list[AdSpan]) -> list[
             else:
                 normal.append(span)
             continue
+        following = lines[indices[-1] + 1] if indices[-1] + 1 < len(lines) else None
+        if block[-1].end == span.end:
+            split = _split_membership(block, appeal, following, vetoes)
+            if split:
+                cuts.extend(split)
+                continue
         reward_end = _reward_end(block, appeal)
         if reward_end is not None:
             # An earlier sign-off may overlap the first sponsor's timestamp.
